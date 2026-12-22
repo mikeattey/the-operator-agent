@@ -6,6 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Db } from "./db.js";
 import { buildContext, type Event, type Provider } from "./context.js";
 import type { Model, ModelResult, ProposedAction } from "./model.js";
+import { Memory } from "./memory.js";
 import { decide } from "./policy.js";
 import type { Registry } from "./registry/load.js";
 import type { Agent } from "./registry/schemas.js";
@@ -36,11 +37,21 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0
 export class Executor {
   private db: Db; private reg: Registry; private model: Model; private tracer: Tracer;
   private providers: Partial<Record<string, Provider>>; private tools: Record<string, ToolImpl>;
+  readonly memory: Memory;
   faults: NonNullable<ExecutorOptions["faults"]>;
 
   constructor(o: ExecutorOptions) {
     this.db = o.db; this.reg = o.reg; this.model = o.model; this.tracer = o.tracer;
-    this.providers = o.providers ?? {}; this.tools = o.tools ?? TOOLS; this.faults = o.faults ?? {};
+    this.memory = new Memory(o.db);
+    // context from memory by default; a provider passed in overrides it
+    const mem = this.memory;
+    this.providers = {
+      prospect_file: ({ event }) => typeof event.payload.person_id === "string"
+        ? mem.prospectFile(event.payload.person_id, typeof event.payload.company_id === "string" ? event.payload.company_id : undefined)
+        : "(no prospect named in this event)",
+      ...(o.providers ?? {}),
+    };
+    this.tools = o.tools ?? TOOLS; this.faults = o.faults ?? {};
   }
 
   /** Accept an event. A repeated dedupe key is dropped: returns null. */
@@ -70,7 +81,7 @@ export class Executor {
   async processNext(): Promise<boolean> {
     if (this.db.isKilled()) return false;
     const ev = this.db.tx(() => {
-      const row = this.db.get<{ event_id: string; kind: string; payload: string }>("SELECT event_id, kind, payload FROM events WHERE state='queued' ORDER BY received_at, event_id LIMIT 1");
+      const row = this.db.get<{ event_id: string; kind: string; payload: string }>("SELECT event_id, kind, payload FROM events WHERE state='queued' ORDER BY received_at, rowid LIMIT 1");
       if (!row) return undefined;
       this.db.run("UPDATE events SET state='running', attempts=attempts+1, updated_at=? WHERE event_id=?", this.db.now(), row.event_id);
       return row;
@@ -150,7 +161,7 @@ export class Executor {
   private async handleProposed(runId: string, agent: Agent, pa: ProposedAction, index: number, base: Record<string, unknown>): Promise<"continue" | "wait"> {
     const impl = this.tools[pa.tool];
     let key: string;
-    try { key = impl ? impl.key(pa.args, { db: this.db, reg: this.reg, runId, agentId: agent.id }) : `${runId}:${index}:${pa.tool}`; }
+    try { key = impl ? impl.key(pa.args, { db: this.db, reg: this.reg, memory: this.memory, runId, agentId: agent.id }) : `${runId}:${index}:${pa.tool}`; }
     catch (e) { key = `${runId}:${index}:${pa.tool}:bad-args`; pa = { ...pa, reason: `${pa.reason} [${(e as Error).message}]` }; }
 
     const existing = this.db.get<ActionRow>("SELECT * FROM actions WHERE action_key=?", key);
@@ -197,7 +208,7 @@ export class Executor {
     this.db.run("UPDATE actions SET state='executing', updated_at=? WHERE action_key=?", this.db.now(), key);
     let result: unknown;
     try {
-      result = impl.execute(JSON.parse(a.args), key, { db: this.db, reg: this.reg, runId: a.run_id, agentId: a.agent_id });
+      result = impl.execute(JSON.parse(a.args), key, { db: this.db, reg: this.reg, memory: this.memory, runId: a.run_id, agentId: a.agent_id });
     } catch (e) {
       this.db.run("UPDATE actions SET state='failed', result=?, updated_at=? WHERE action_key=?", JSON.stringify({ error: (e as Error).message }), this.db.now(), key);
       this.tracer.write({ ts: this.db.now(), step: "action", run_id: a.run_id, agent: a.agent_id, action: { tool: a.tool, key, tier: a.tier, state: "failed", rule: null }, reason: (e as Error).message });

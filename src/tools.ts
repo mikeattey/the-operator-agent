@@ -2,9 +2,10 @@
 // retried run or a duplicated event, gets the same key, and the action log and the service both act on it once.
 import { createHash } from "node:crypto";
 import type { Db } from "./db.js";
+import type { Memory, Kind, Scope } from "./memory.js";
 import type { Registry } from "./registry/load.js";
 
-export interface ToolCtx { db: Db; reg: Registry; runId: string; agentId: string }
+export interface ToolCtx { db: Db; reg: Registry; memory: Memory; runId: string; agentId: string }
 export interface ToolImpl {
   /** The idempotency key of this effect. */
   key(args: Record<string, unknown>, ctx: ToolCtx): string;
@@ -51,8 +52,31 @@ export const TOOLS: Record<string, ToolImpl> = {
   record_opt_out: {
     key: a => `optout:${str(a.person_id, "person_id")}`,
     execute: (a, _k, c) => {
-      c.db.run("INSERT OR IGNORE INTO opt_outs VALUES (?,?,?)", str(a.person_id, "person_id"), str(a.source_message, "source_message"), c.db.now());
+      const person = str(a.person_id, "person_id"), source = str(a.source_message, "source_message");
+      c.db.run("INSERT OR IGNORE INTO opt_outs VALUES (?,?,?)", person, source, c.db.now());
+      c.memory.write({ scope: "prospect", subject: `person:${person}`, kind: "preference", key: "contact", value: "opted out: do not contact", source, written_by: c.agentId });
       return { recorded: true };
     },
+  },
+  write_memory: {
+    // same entry from a retried run = same key; a changed value is a new entry that replaces the old one
+    key: a => `mem:${str(a.scope, "scope")}:${str(a.subject, "subject")}:${str(a.key, "key")}:${short(String(a.value))}`,
+    execute: (a, _k, c) => {
+      const agent = c.reg.agents.get(c.agentId);
+      if (!agent) throw new Error(`unknown agent ${c.agentId}`);
+      const e = c.memory.for(agent).write({
+        scope: str(a.scope, "scope") as Scope, subject: str(a.subject, "subject"), kind: str(a.kind, "kind") as Kind,
+        key: str(a.key, "key"), value: str(a.value, "value"), source: str(a.source, "source"),
+      });
+      return { entry_id: e.entry_id, replaces: e.replaces };
+    },
+  },
+  forget_entry: {
+    key: a => `forget:${typeof a.entry_id === "string" ? a.entry_id : str(a.subject, "subject")}`,
+    execute: (a, _k, c) => {
+      const target = typeof a.entry_id === "string" ? { entry_id: a.entry_id } : { subject: str(a.subject, "subject") };
+      return { forgotten: c.memory.forget(target, str(a.reason, "reason"), c.agentId) };
+    },
+    summary: a => `Forget ${a.entry_id ?? a.subject}: ${a.reason}`,
   },
 };
