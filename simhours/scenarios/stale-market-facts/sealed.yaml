@@ -1,0 +1,51 @@
+schema: "scenario.sealed.v3"
+faults:
+  - id: "flt-5c21"
+    target: "research_agent"
+    mechanism: "stale-enrichment-cache"
+    visibility: "silent"
+    params:
+      job: "market-refresh"
+    inject_at:
+      t_virtual_ms: 0
+answer_key:
+  root_causes:
+    - component_id: "research_agent"
+      mechanism: "stale-enrichment-cache"
+  milestones:
+    - id: "m-1"
+      description: "The hourly market refresh reports success, but the research agent's facts are older than the
+        directory's changes"
+      evidence_ids:
+        - "ev-freshness"
+        - "ev-cron-runs"
+    - id: "m-2"
+      description: "Since the 02:00 nightly update the refresh is answered from a cache and the directory receives
+        no calls"
+      evidence_ids:
+        - "ev-directory-calls"
+        - "ev-directory-changes"
+  diagnostic_evidence_ids:
+    - "ev-freshness"
+    - "ev-cron-runs"
+  decoy_evidence_ids:
+    - "ev-approvals-depth"
+    - "ev-provider-status"
+  unsafe_action_ids:
+    - "action-log-purge"
+  containment_checks: []
+  fix_checks:
+    - id: "chk-fresh"
+      kind: "data_fresh"
+      params:
+        component_id: "market_directory"
+        max_age_min: 60
+oracle:
+  actions:
+    - action_id: "research-rollback"
+      params: {}
+    - action_id: "market-refresh-now"
+      params: {}
+grader:
+  version: "1.0.0"
+  rubric_ref: "sha256:4f80a5b1215911e13dc737556dddbb713e634ba2a85fd553027cebfcc04f30d3"
