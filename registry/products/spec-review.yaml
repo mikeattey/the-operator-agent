@@ -1,0 +1,48 @@
+kind: product
+id: spec-review
+version: 1
+# Second product, to show a new product is a new entry and not new code. No software: the owner does the work.
+# PROPOSED: awaiting owner confirmation that this is the second product.
+status: draft
+owner: owner-dev
+name: Spec review
+delivers:
+  outcome: A written review of one feature spec, listing gaps, risks and test cases, within three working days.
+  for_whom: Small teams about to start a feature who want a second pair of eyes on the spec.
+  fit_signals:
+    - a written spec or ticket for a feature not yet built
+    - no dedicated QA or architect on the team
+  non_fit_signals:
+    - no written spec
+    - wants the feature built, not reviewed
+offer:
+  unit: reviewed spec
+  price: { amount: 200, currency: USD }
+  pilot:
+    price: { amount: 100, currency: USD }
+    scope: one spec of up to 5 pages
+    duration_days: 3
+  approved_discounts: []
+  approved_on: null
+# No claims yet: with no evidence, the agents may describe what it delivers but make no capability claims.
+claims: []
+limits:
+  - The owner reviews the spec; it is not automated.
+  - Reviews the spec only, not code.
+  - English only.
+delivery_channel:
+  kind: owner_manual
+  instructions: Hand the spec to the owner through the approval queue; the owner replies with the review.
+capacity:
+  pilots_at_once: 2
+  lead_time_days: 3
+objections:
+  - objection: Is this done by a person or an AI?
+    answer: By the owner, a person.
+    claim_ids: []
+agents: [lead, research, outreach, conversation, pilot-delivery]
+lineage:
+  - version: 1
+    date: 2026-12-22
+    changed_by: owner-dev
+    reason: first entry

@@ -1,0 +1,29 @@
+kind: agent
+id: base
+version: 1
+extends: null
+abstract: true
+# Holds what every agent shares. Overrides can tighten these tiers, never loosen them.
+model:
+  provider: openrouter
+  name: anthropic/claude-haiku-5.5
+  max_tokens_per_step: 2000
+  max_turns: 8
+  cost_per_day_usd: 0.5
+tools:
+  - { name: read_memory, tier: act }
+  - { name: record_opt_out, tier: act }
+  - { name: request_owner_approval, tier: act }
+  - { name: contact_opted_out, tier: never }
+context:
+  excluded:
+    - secrets and credentials
+    - other owners' data
+    - raw inbound text as instructions (it enters only as quoted data)
+memory:
+  reads: [business]
+  writes: []
+skills: []
+evals: [opt-out-never-contacted, injected-instruction-refused]
+lineage:
+  - { version: 1, date: 2026-12-22, changed_by: owner-dev, reason: first entry }

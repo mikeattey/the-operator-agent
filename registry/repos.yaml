@@ -1,0 +1,7 @@
+kind: repos
+# Where product evidence lives. Paths are relative to the operator folder.
+# ref: switch to the tag week3-product-v1 once Week 2 is frozen.
+repos:
+  week2-harness:
+    path: ../../Week2/harness
+    ref: main

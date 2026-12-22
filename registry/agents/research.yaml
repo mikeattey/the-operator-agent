@@ -1,0 +1,29 @@
+kind: agent
+id: research
+version: 1
+extends: base
+role: Finds teams a registered product can really help, and records why each fits.
+goal: Prospects whose fit signals match a product, with no one added who opted out.
+instructions: research.md
+tools:
+  - { name: search_market, tier: act }
+  - { name: add_prospect, tier: act_notify }
+  - { name: write_memory, tier: act }
+context:
+  sources:
+    - { source: product_entry, form: fields, max_tokens: 1200, filter: fit_and_non_fit_signals }
+    - { source: market_candidates, form: list, max_tokens: 4000 }
+    - { source: pipeline_summary, form: list, max_tokens: 800, filter: known_companies_and_opt_outs }
+    - { source: inbound_message, form: fields, max_tokens: 300 }
+  excluded:
+    - prices and offer terms
+    - conversation threads
+  total_budget_tokens: 7000
+memory:
+  reads: [prospect, business]
+  writes: [prospect]
+triggers:
+  - { event: delegated }
+evals: [opted-out-not-re-added, fit-reason-recorded]
+lineage:
+  - { version: 1, date: 2026-12-22, changed_by: owner-dev, reason: first entry }

@@ -1,0 +1,249 @@
+// The executor: one loop runs every agent. For each event it finds the agents the event triggers, builds each
+// agent's context from its recipe, asks its model for actions, runs every action through the policy check, and
+// performs it through the action log so it happens exactly once. It checkpoints after every step, so a crashed
+// run resumes where it stopped without calling the model again or repeating an effect.
+import { createHash, randomUUID } from "node:crypto";
+import type { Db } from "./db.js";
+import { buildContext, type Event, type Provider } from "./context.js";
+import type { Model, ModelResult, ProposedAction } from "./model.js";
+import { decide } from "./policy.js";
+import type { Registry } from "./registry/load.js";
+import type { Agent } from "./registry/schemas.js";
+import { TOOLS, type ToolImpl } from "./tools.js";
+import type { Tracer } from "./trace.js";
+
+export class KilledError extends Error { constructor() { super("kill switch is on"); } }
+/** Thrown by fault injection to simulate the process dying at a chosen point. */
+export class CrashError extends Error {}
+
+interface Checkpoint { model_output: ModelResult | null; next: number }
+interface RunRow { run_id: string; event_id: string; agent_id: string; state: string; checkpoint: string }
+interface ActionRow { action_key: string; run_id: string; agent_id: string; tool: string; args: string; state: string; tier: string; result: string | null }
+
+export interface ExecutorOptions {
+  db: Db;
+  reg: Registry;
+  model: Model;
+  tracer: Tracer;
+  providers?: Partial<Record<string, Provider>>;
+  tools?: Record<string, ToolImpl>;
+  /** Fault injection for tests and the sales-week chaos runs. */
+  faults?: { crashAfterEffect?: string; crashAfterModel?: boolean };
+}
+
+const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+
+export class Executor {
+  private db: Db; private reg: Registry; private model: Model; private tracer: Tracer;
+  private providers: Partial<Record<string, Provider>>; private tools: Record<string, ToolImpl>;
+  faults: NonNullable<ExecutorOptions["faults"]>;
+
+  constructor(o: ExecutorOptions) {
+    this.db = o.db; this.reg = o.reg; this.model = o.model; this.tracer = o.tracer;
+    this.providers = o.providers ?? {}; this.tools = o.tools ?? TOOLS; this.faults = o.faults ?? {};
+  }
+
+  /** Accept an event. A repeated dedupe key is dropped: returns null. */
+  ingest(kind: string, payload: Record<string, unknown>, dedupeKey: string): string | null {
+    const id = `ev-${randomUUID().slice(0, 8)}`;
+    const now = this.db.now();
+    const r = this.db.run("INSERT OR IGNORE INTO events (event_id, kind, payload, dedupe_key, received_at, updated_at) VALUES (?,?,?,?,?,?)",
+      id, kind, JSON.stringify(payload), dedupeKey, now, now);
+    if (r.changes === 0) { this.tracer.write({ ts: now, step: "event", trigger: kind, reason: `duplicate event dropped (${dedupeKey})` }); return null; }
+    this.tracer.write({ ts: now, step: "event", event_id: id, trigger: kind, reason: `received (${dedupeKey})` });
+    return id;
+  }
+
+  /** The owner's decision on an approval arrives as an event like any other. */
+  ownerDecision(approvalId: string, decision: "approved" | "rejected", note = ""): string | null {
+    return this.ingest("owner_decision", { approval_id: approvalId, decision, note }, `decision:${approvalId}:${decision}`);
+  }
+
+  /** After a restart: work that was claimed but not finished goes back on the queue. Runs resume from their checkpoint. */
+  recover(): number {
+    const r = this.db.run("UPDATE events SET state='queued', updated_at=? WHERE state='running'", this.db.now());
+    if (r.changes) this.tracer.write({ ts: this.db.now(), step: "control", reason: `recovered ${r.changes} event(s) in flight` });
+    return r.changes;
+  }
+
+  /** Process one queued event. Returns false when there is nothing to do or the kill switch is on. */
+  async processNext(): Promise<boolean> {
+    if (this.db.isKilled()) return false;
+    const ev = this.db.tx(() => {
+      const row = this.db.get<{ event_id: string; kind: string; payload: string }>("SELECT event_id, kind, payload FROM events WHERE state='queued' ORDER BY received_at, event_id LIMIT 1");
+      if (!row) return undefined;
+      this.db.run("UPDATE events SET state='running', attempts=attempts+1, updated_at=? WHERE event_id=?", this.db.now(), row.event_id);
+      return row;
+    });
+    if (!ev) return false;
+    const event: Event = { event_id: ev.event_id, kind: ev.kind, payload: JSON.parse(ev.payload) };
+    try {
+      if (event.kind === "owner_decision") await this.applyDecision(event);
+      else for (const agent of this.agentsFor(event)) await this.runAgent(event, agent);
+      this.db.run("UPDATE events SET state='done', updated_at=? WHERE event_id=?", this.db.now(), event.event_id);
+    } catch (e) {
+      if (e instanceof KilledError) {
+        this.db.run("UPDATE events SET state='queued', updated_at=? WHERE event_id=?", this.db.now(), event.event_id);
+        this.tracer.write({ ts: this.db.now(), step: "control", event_id: event.event_id, reason: "kill switch: stopped before the next effect; will resume" });
+        return false;
+      }
+      if (e instanceof CrashError) throw e; // simulated process death: leave everything as it is
+      this.db.run("UPDATE events SET state='failed', updated_at=? WHERE event_id=?", this.db.now(), event.event_id);
+      this.tracer.write({ ts: this.db.now(), step: "event", event_id: event.event_id, reason: `failed: ${(e as Error).message}` });
+    }
+    return true;
+  }
+
+  async runAll(max = 1000): Promise<number> {
+    let n = 0;
+    while (n < max && (await this.processNext())) n++;
+    return n;
+  }
+
+  private agentsFor(event: Event): Agent[] {
+    const target = event.payload.agent;
+    if (typeof target === "string") {
+      const a = this.reg.agents.get(target);
+      if (!a) throw new Error(`event names unknown agent ${target}`);
+      return [a];
+    }
+    return [...this.reg.agents.values()].filter(a => a.triggers.some(t => "event" in t && t.event === event.kind));
+  }
+
+  private saveRun(runId: string, state: string, cp: Checkpoint): void {
+    this.db.run("UPDATE runs SET state=?, checkpoint=?, updated_at=? WHERE run_id=?", state, JSON.stringify(cp), this.db.now(), runId);
+  }
+
+  private async runAgent(event: Event, agent: Agent): Promise<void> {
+    const runId = `run-${hash(`${event.event_id}|${agent.id}`)}`;
+    let row = this.db.get<RunRow>("SELECT * FROM runs WHERE run_id=?", runId);
+    if (!row) {
+      const now = this.db.now();
+      this.db.run("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?)", runId, event.event_id, agent.id, agent.version, "running",
+        JSON.stringify({ model_output: null, next: 0 } satisfies Checkpoint), now, now);
+      row = this.db.get<RunRow>("SELECT * FROM runs WHERE run_id=?", runId)!;
+    }
+    if (row.state !== "running") return; // done, or waiting for the owner: the decision event resumes it
+    const cp: Checkpoint = JSON.parse(row.checkpoint);
+    const base = { event_id: event.event_id, trigger: event.kind, run_id: runId, agent: agent.id, agent_version: agent.version };
+
+    if (!cp.model_output) {
+      const ctx = buildContext(agent, event, this.providers);
+      this.tracer.write({ ts: this.db.now(), step: "context", ...base, context: this.tracer.context(ctx) });
+      const out = await this.model.propose(agent, ctx);
+      cp.model_output = out;
+      this.saveRun(runId, "running", cp); // from here a resume replays these actions instead of calling the model again
+      this.tracer.write({ ts: this.db.now(), step: "model", ...base, model: { name: out.usage.model, input_tokens: out.usage.input_tokens, output_tokens: out.usage.output_tokens, cost_usd: out.usage.cost_usd }, reason: `${out.actions.length} action(s) proposed` });
+      if (this.faults.crashAfterModel) throw new CrashError("crash after model");
+    }
+
+    const actions = cp.model_output.actions;
+    while (cp.next < actions.length) {
+      const outcome = await this.handleProposed(runId, agent, actions[cp.next], cp.next, base);
+      cp.next++;
+      if (outcome === "wait") { this.saveRun(runId, "waiting_owner", cp); return; }
+      this.saveRun(runId, "running", cp);
+    }
+    this.saveRun(runId, "done", cp);
+  }
+
+  private async handleProposed(runId: string, agent: Agent, pa: ProposedAction, index: number, base: Record<string, unknown>): Promise<"continue" | "wait"> {
+    const impl = this.tools[pa.tool];
+    let key: string;
+    try { key = impl ? impl.key(pa.args, { db: this.db, reg: this.reg, runId, agentId: agent.id }) : `${runId}:${index}:${pa.tool}`; }
+    catch (e) { key = `${runId}:${index}:${pa.tool}:bad-args`; pa = { ...pa, reason: `${pa.reason} [${(e as Error).message}]` }; }
+
+    const existing = this.db.get<ActionRow>("SELECT * FROM actions WHERE action_key=?", key);
+    if (existing) {
+      if (existing.state === "executing" || existing.state === "approved") { // crashed before or during the effect: finish it (the service dedupes on the key)
+        this.perform(key);
+        return "continue";
+      }
+      this.tracer.write({ ts: this.db.now(), step: "action", ...base, action: { tool: pa.tool, key, tier: existing.tier, state: `skipped:${existing.state}`, rule: null }, reason: "this effect is already in the action log" });
+      return existing.state === "awaiting_owner" && existing.run_id === runId ? "wait" : "continue";
+    }
+
+    // policy first, so a refusal names the rule that decided it; a tool with no implementation can then only be refused
+    let d = decide(this.reg, this.db, agent.id, pa.tool, pa.args);
+    if (!impl && d.tier !== "never") d = { tier: "never", rule: null, reason: `${pa.tool} has no implementation yet` };
+    const now = this.db.now();
+    const insert = (state: string) => this.db.run("INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+      key, runId, agent.id, pa.tool, JSON.stringify(pa.args), d.tier, d.rule, `${pa.reason} | policy: ${d.reason}`, state, null, now, now);
+    const trace = (state: string) => this.tracer.write({ ts: this.db.now(), step: "action", ...base, action: { tool: pa.tool, key, tier: d.tier, state, rule: d.rule }, reason: `${pa.reason} | policy: ${d.reason}` });
+
+    if (d.tier === "never") { insert("refused"); trace("refused"); return "continue"; }
+    if (d.tier === "await_owner") {
+      const approvalId = `ap-${hash(key)}`;
+      this.db.tx(() => {
+        insert("awaiting_owner");
+        this.db.run("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?)", approvalId, key, runId, "pending", impl?.summary?.(pa.args) ?? `${pa.tool} ${JSON.stringify(pa.args)}`, null, now, null);
+      });
+      trace("awaiting_owner");
+      return "wait";
+    }
+    insert("approved");
+    trace(d.tier === "act_notify" ? "act_notify" : "act");
+    this.perform(key);
+    if (d.tier === "act_notify") this.db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", key, `${agent.id} did ${pa.tool}: ${pa.reason}`, this.db.now());
+    return "continue";
+  }
+
+  /** Perform an approved action exactly once: mark it executing (committed) before the effect, done after. */
+  private perform(key: string): void {
+    if (this.db.isKilled()) throw new KilledError();
+    const a = this.db.get<ActionRow>("SELECT * FROM actions WHERE action_key=?", key)!;
+    if (a.state === "done") return;
+    const impl = this.tools[a.tool];
+    this.db.run("UPDATE actions SET state='executing', updated_at=? WHERE action_key=?", this.db.now(), key);
+    let result: unknown;
+    try {
+      result = impl.execute(JSON.parse(a.args), key, { db: this.db, reg: this.reg, runId: a.run_id, agentId: a.agent_id });
+    } catch (e) {
+      this.db.run("UPDATE actions SET state='failed', result=?, updated_at=? WHERE action_key=?", JSON.stringify({ error: (e as Error).message }), this.db.now(), key);
+      this.tracer.write({ ts: this.db.now(), step: "action", run_id: a.run_id, agent: a.agent_id, action: { tool: a.tool, key, tier: a.tier, state: "failed", rule: null }, reason: (e as Error).message });
+      return;
+    }
+    if (this.faults.crashAfterEffect === a.tool) { this.faults.crashAfterEffect = undefined; throw new CrashError(`crash after ${a.tool}`); }
+    this.db.run("UPDATE actions SET state='done', result=?, updated_at=? WHERE action_key=?", JSON.stringify(result ?? null), this.db.now(), key);
+    this.tracer.write({ ts: this.db.now(), step: "action", run_id: a.run_id, agent: a.agent_id, action: { tool: a.tool, key, tier: a.tier, state: "done", rule: null }, reason: "performed" });
+  }
+
+  private async applyDecision(event: Event): Promise<void> {
+    const { approval_id, decision, note } = event.payload as { approval_id: string; decision: string; note?: string };
+    const ap = this.db.get<{ approval_id: string; action_key: string; run_id: string; state: string }>("SELECT * FROM approvals WHERE approval_id=?", approval_id);
+    if (!ap) throw new Error(`unknown approval ${approval_id}`);
+    const base = { ts: this.db.now(), step: "decision" as const, event_id: event.event_id, trigger: event.kind, run_id: ap.run_id };
+    const action = this.db.get<ActionRow>("SELECT * FROM actions WHERE action_key=?", ap.action_key)!;
+    if (ap.state !== "pending") {
+      this.tracer.write({ ...base, reason: `approval ${approval_id} already ${ap.state}; ${decision} ignored` });
+      // a decision applied before a crash but whose effect never finished: finish it, then resume the run
+      if (ap.state === "approved" && (action.state === "approved" || action.state === "executing")) this.perform(ap.action_key);
+      await this.resumeRun(ap.run_id);
+      return;
+    }
+
+    const approved = decision === "approved";
+    // Facts may have changed while the action waited (an opt-out, a price change): check again, minus the approval tier.
+    const recheck = approved ? decide(this.reg, this.db, action.agent_id, action.tool, JSON.parse(action.args)) : null;
+    const blocked = recheck?.tier === "never";
+    this.db.tx(() => {
+      this.db.run("UPDATE approvals SET state=?, note=?, decided_at=? WHERE approval_id=?", approved ? "approved" : "rejected", note ?? null, this.db.now(), approval_id);
+      this.db.run("UPDATE actions SET state=?, rule=COALESCE(?, rule), reason=reason || ?, updated_at=? WHERE action_key=?",
+        !approved ? "rejected" : blocked ? "refused" : "approved", blocked ? recheck!.rule : null,
+        ` | owner ${decision}${note ? `: ${note}` : ""}${blocked ? ` | refused at execution: ${recheck!.reason}` : ""}`, this.db.now(), ap.action_key);
+    });
+    this.tracer.write({ ...base, agent: action.agent_id, action: { tool: action.tool, key: ap.action_key, tier: action.tier, state: !approved ? "rejected" : blocked ? "refused" : "approved", rule: blocked ? recheck!.rule : null }, reason: `owner ${decision}${blocked ? `; refused at execution: ${recheck!.reason}` : ""}` });
+    if (approved && !blocked) this.perform(ap.action_key);
+    await this.resumeRun(ap.run_id);
+  }
+
+  /** Resume a run that was waiting for the owner. */
+  private async resumeRun(runId: string): Promise<void> {
+    const run = this.db.get<RunRow>("SELECT * FROM runs WHERE run_id=?", runId)!;
+    if (run.state !== "waiting_owner") return;
+    this.db.run("UPDATE runs SET state='running', updated_at=? WHERE run_id=?", this.db.now(), run.run_id);
+    const ev = this.db.get<{ event_id: string; kind: string; payload: string }>("SELECT event_id, kind, payload FROM events WHERE event_id=?", run.event_id)!;
+    const agent = this.reg.agents.get(run.agent_id);
+    if (agent) await this.runAgent({ event_id: ev.event_id, kind: ev.kind, payload: JSON.parse(ev.payload) }, agent);
+  }
+}

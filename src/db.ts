@@ -1,0 +1,76 @@
+// One SQLite database holds all run state: events, runs, the action log, approvals, the mail sandbox and control
+// flags. One place for state means "did this happen?" has one answer, which is what makes exactly-once possible.
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+
+const SCHEMA = `
+PRAGMA busy_timeout = 5000;
+PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS events (
+  event_id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL,
+  dedupe_key TEXT NOT NULL UNIQUE,           -- the market delivers some events twice; the second is dropped here
+  state TEXT NOT NULL DEFAULT 'queued',      -- queued | running | done | failed
+  attempts INTEGER NOT NULL DEFAULT 0, received_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runs (
+  run_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, agent_id TEXT NOT NULL, agent_version INTEGER NOT NULL,
+  state TEXT NOT NULL,                       -- running | waiting_owner | done | failed
+  checkpoint TEXT NOT NULL,                  -- JSON: model output once received, next action index
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS actions (
+  action_key TEXT PRIMARY KEY,               -- idempotency key: business key of the effect, not the request
+  run_id TEXT NOT NULL, agent_id TEXT NOT NULL, tool TEXT NOT NULL, args TEXT NOT NULL,
+  tier TEXT NOT NULL, rule TEXT, reason TEXT,
+  state TEXT NOT NULL,                       -- awaiting_owner | approved | rejected | refused | executing | done | failed
+  result TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS approvals (
+  approval_id TEXT PRIMARY KEY, action_key TEXT NOT NULL UNIQUE, run_id TEXT NOT NULL,
+  state TEXT NOT NULL,                       -- pending | approved | rejected
+  summary TEXT NOT NULL, note TEXT, created_at TEXT NOT NULL, decided_at TEXT);
+CREATE TABLE IF NOT EXISTS owner_notices (
+  notice_id INTEGER PRIMARY KEY AUTOINCREMENT, action_key TEXT, text TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS opt_outs (
+  person_id TEXT PRIMARY KEY, source_message TEXT NOT NULL, recorded_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sandbox_mail (
+  message_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
+  direction TEXT NOT NULL, person_id TEXT NOT NULL, to_addr TEXT NOT NULL, subject TEXT, body TEXT NOT NULL,
+  sent_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+`;
+
+export class Db {
+  readonly sql: DatabaseSync;
+  /** Simulated clock: the sales week runs compressed, so time comes from here, never from Date directly. */
+  clock: () => string = () => new Date().toISOString();
+
+  constructor(path: string) {
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+    this.sql = new DatabaseSync(path);
+    this.sql.exec(SCHEMA);
+  }
+
+  now(): string { return this.clock(); }
+
+  get<T>(q: string, ...p: (string | number | null)[]): T | undefined {
+    return this.sql.prepare(q).get(...p) as T | undefined;
+  }
+  all<T>(q: string, ...p: (string | number | null)[]): T[] {
+    return this.sql.prepare(q).all(...p) as T[];
+  }
+  run(q: string, ...p: (string | number | null)[]): { changes: number } {
+    const r = this.sql.prepare(q).run(...p);
+    return { changes: Number(r.changes) };
+  }
+  tx<T>(fn: () => T): T {
+    this.sql.exec("BEGIN IMMEDIATE");
+    try { const r = fn(); this.sql.exec("COMMIT"); return r; } catch (e) { this.sql.exec("ROLLBACK"); throw e; }
+  }
+
+  // ---- kill switch ----
+  isKilled(): boolean { return this.get<{ value: string }>("SELECT value FROM control WHERE key='killed'")?.value === "1"; }
+  setKilled(on: boolean): void {
+    this.run("INSERT INTO control VALUES ('killed', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at", on ? "1" : "0", this.now());
+  }
+
+  close(): void { this.sql.close(); }
+}

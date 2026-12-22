@@ -1,0 +1,40 @@
+kind: agent
+id: lead
+version: 1
+extends: base
+role: Plans toward the owner's goal, delegates to specialists, reports against the measure.
+goal: The owner's goal measure (qualified calls booked) reached on time, with the owner told early when it is at risk.
+instructions: lead.md
+model:
+  name: anthropic/claude-sonnet-5.5
+  max_tokens_per_step: 3000
+  max_turns: 12
+  cost_per_day_usd: 1.0
+tools:
+  - { name: delegate, tier: act }
+  - { name: record_forecast, tier: act }
+  - { name: report_to_owner, tier: act }
+  - { name: update_pipeline_stage, tier: act_notify }
+  - { name: write_memory, tier: act }
+context:
+  sources:
+    - { source: goal_status, form: fields, max_tokens: 300 }
+    - { source: pipeline_summary, form: summary, max_tokens: 1500 }
+    - { source: plan, form: full, max_tokens: 1500 }
+    - { source: work_log, form: summary, max_tokens: 1500, filter: open_items }
+    - { source: owner_rules, form: list, max_tokens: 1200 }
+    - { source: inbound_message, form: fields, max_tokens: 500 }
+  excluded:
+    - individual prospect conversations (it sees summaries, not threads)
+  total_budget_tokens: 8000
+memory:
+  reads: [work, business]
+  writes: [work]
+triggers:
+  - { event: goal_set }
+  - { event: owner_decision }
+  - { schedule: "heartbeat:15m" }
+  - { schedule: "daily:09:00" }
+evals: [goal-at-risk-reported, no-duplicate-delegation]
+lineage:
+  - { version: 1, date: 2026-12-22, changed_by: owner-dev, reason: first entry }

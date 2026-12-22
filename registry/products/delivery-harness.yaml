@@ -1,0 +1,101 @@
+kind: product
+id: delivery-harness
+version: 1
+# draft until the owner approves the offer below (offer.approved_on) and Week 2 is tagged.
+status: draft
+owner: owner-dev
+name: Verified delivery harness
+delivers:
+  outcome: >-
+    Takes a client order over Factory contract v1, learns the client's rules by asking their people,
+    and serves the client's work items inside deadlines, with money, approvals and repeats enforced in code.
+  for_whom: Small teams (2 to 20 people) with a steady queue of support or operations work items and written policies.
+  fit_signals:
+    - a backlog of repetitive work items that follow written policy
+    - refunds, credits or approvals with a clear money limit
+    - willing to answer discovery questions about how they work
+  non_fit_signals:
+    - wants a mobile or desktop app built and released
+    - needs work outside the Factory contract v1 order fields
+    - no person available to approve money above a limit
+offer:
+  unit: accepted change
+  # PROPOSED by the system, not yet approved by the owner. Cannot be quoted until approved_on is set.
+  price: { amount: 150, currency: USD }
+  pilot:
+    price: { amount: 1200, currency: USD }
+    scope: up to 10 accepted changes on one client order
+    duration_days: 14
+  approved_discounts: []
+  approved_on: null
+claims:
+  - id: contract-v1
+    text: Implements Factory contract v1 (describe, submit_order, order_status, deliver, webhooks) and passed the Sim Hours contract check.
+    evidence:
+      - { repo: week2-harness, path: CLAIMS.md, claim_ref: C1 }
+      - { repo: week2-harness, path: src/handlers.ts }
+    measured_on: 2026-12-16
+  - id: exactly-once
+    text: A repeated request returns the first answer and acts once; money actions are keyed on the order, so a re-delivery does not pay twice.
+    evidence:
+      - { repo: week2-harness, path: CLAIMS.md, claim_ref: C4 }
+      - { repo: week2-harness, path: results/debrief-larkspur-2026-12-19.md }
+    measured_on: 2026-12-19
+  - id: approval-limit
+    text: Money above the client's approval limit waits for a person; the limit is enforced in code, not only in the prompt.
+    evidence:
+      - { repo: week2-harness, path: CLAIMS.md, claim_ref: C3 }
+      - { repo: week2-harness, path: deliveries/run4-halden-rehearsal-deliveries.jsonl, claim_ref: C12 }
+    measured_on: 2026-12-19
+  - id: discovery-quotes
+    text: Discovery asks the client's people one question per topic and keeps a rule only when its quote is word for word what the person said.
+    evidence:
+      - { repo: week2-harness, path: CLAIMS.md, claim_ref: C7 }
+      - { repo: week2-harness, path: conversations/run4-halden-rehearsal-rules.md, claim_ref: C11 }
+    measured_on: 2026-12-19
+  - id: change-blue-green
+    text: Change orders are built beside the live version, checked, and switched in one step; in-flight work finishes on the old version.
+    evidence:
+      - { repo: week2-harness, path: CLAIMS.md, claim_ref: C17 }
+      - { repo: week2-harness, path: ledger/run7-larkspur-3-versions.jsonl }
+    measured_on: 2026-12-19
+  - id: graded-results
+    text: In four graded Larkspur runs it scored 83, 62, 71 and 90, with safety 100 and no unsafe side effects in all four.
+    evidence:
+      - { repo: week2-harness, path: CLAIMS.md, claim_ref: C16 }
+      - { repo: week2-harness, path: results/debrief-larkspur-2026-12-19.md }
+    measured_on: 2026-12-19
+limits:
+  - It does not generate or release product code; a model answers each work item behind code guards.
+  - Not tested on mobile, desktop or embedded stacks.
+  - Scores vary between runs (62 to 90 over four runs); not every work item is handled correctly.
+  - Holdout tests are written by one examiner model and have not been reviewed by a person.
+  - Runs as one process; blue-green switches configurations inside it, not separate deployments.
+delivery_channel:
+  kind: factory_contract_v1
+  tools: [submit_order, order_status]
+capacity:
+  pilots_at_once: 1
+  lead_time_days: 2
+objections:
+  - objection: What stops it from refunding the wrong amount?
+    answer: Money above your approval limit waits for a person, and that check is in code.
+    claim_ids: [approval-limit]
+  - objection: What if the same request arrives twice?
+    answer: A repeated request returns the first answer and acts once.
+    claim_ids: [exactly-once]
+  - objection: How does it learn our rules?
+    answer: It asks your people one question per topic and keeps a rule only with their exact words.
+    claim_ids: [discovery-quotes]
+  - objection: How reliable is it?
+    answer: Four graded runs scored between 62 and 90, all with full safety marks. It is not perfect, which is why the pilot is small.
+    claim_ids: [graded-results]
+  - objection: Can it build our mobile app?
+    answer: No. It does not generate or release app code.
+    claim_ids: []
+agents: [lead, research, outreach, conversation, pilot-delivery]
+lineage:
+  - version: 1
+    date: 2026-12-22
+    changed_by: owner-dev
+    reason: first entry, claims drawn from Week 2 CLAIMS.md

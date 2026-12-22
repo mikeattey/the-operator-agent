@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "kind": {
+      "type": "string",
+      "const": "owner"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]*$"
+    },
+    "version": {
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "contact": {
+      "type": "object",
+      "properties": {
+        "channel": {
+          "type": "string",
+          "enum": [
+            "approval_queue",
+            "sandbox_mail"
+          ]
+        }
+      },
+      "required": [
+        "channel"
+      ]
+    },
+    "goals": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "statement": {
+            "type": "string",
+            "minLength": 1
+          },
+          "measure": {
+            "type": "object",
+            "properties": {
+              "metric": {
+                "type": "string",
+                "enum": [
+                  "qualified_calls_booked",
+                  "pilots_signed",
+                  "replies_received"
+                ]
+              },
+              "target": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "within_days": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "metric",
+              "target",
+              "within_days"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "statement",
+          "measure"
+        ]
+      }
+    },
+    "approves": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "minLength": 1
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    },
+    "stand_in": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*$"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "owner id who decides when this owner is away; null = work waits"
+    },
+    "voice": {
+      "type": "object",
+      "properties": {
+        "tone": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sign_off": {
+          "type": "string",
+          "minLength": 1
+        },
+        "avoid": {
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "tone",
+        "sign_off"
+      ]
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "model_cost_per_day_usd": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "required": [
+        "model_cost_per_day_usd"
+      ]
+    },
+    "lineage": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "date": {
+            "type": "string",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "changed_by": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "evals_passed": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "version",
+          "date",
+          "changed_by",
+          "reason"
+        ]
+      }
+    }
+  },
+  "required": [
+    "kind",
+    "id",
+    "version",
+    "name",
+    "contact",
+    "goals",
+    "approves",
+    "stand_in",
+    "voice",
+    "limits",
+    "lineage"
+  ],
+  "additionalProperties": false
+}

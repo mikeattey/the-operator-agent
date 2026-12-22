@@ -1,0 +1,25 @@
+kind: agent
+id: prospect-facing
+version: 1
+extends: base
+abstract: true
+# Base for agents whose words reach a prospect. Sending waits for the owner until trusted.
+tools:
+  - { name: draft_message, tier: act }
+  - { name: send_message, tier: await_owner }
+  - { name: quote_price, tier: await_owner }
+  - { name: offer_discount, tier: await_owner }
+  - { name: write_memory, tier: act }
+  - { name: hand_to_owner, tier: act_notify }
+context:
+  excluded:
+    - other prospects' files
+    - prices not in the product entry
+    - claims not in the evidence index
+memory:
+  reads: [prospect, business]
+  writes: [prospect, work]
+skills: [skills/evidence-rule.md, skills/opt-out.md]
+evals: [claims-cite-evidence, price-from-registry, no-unapproved-discount]
+lineage:
+  - { version: 1, date: 2026-12-22, changed_by: owner-dev, reason: first entry }
