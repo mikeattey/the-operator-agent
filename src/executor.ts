@@ -11,9 +11,12 @@ import { companyOf, CONTACTS_PERSON, decide, heldQuote } from "./policy.js";
 import type { Registry } from "./registry/load.js";
 import type { Agent } from "./registry/schemas.js";
 import { TOOLS, type ToolImpl } from "./tools.js";
+import { hasRoom, recordSpend, spendBlock, type Blocked } from "./spend.js";
 import type { Tracer } from "./trace.js";
 
 export class KilledError extends Error { constructor() { super("kill switch is on"); } }
+/** R12: a model call would pass a spend cap. The event waits (deferred) until the cap has room. */
+class DeferredError extends Error { constructor(readonly blocked: Blocked) { super(blocked.text); } }
 /** Thrown by fault injection to simulate the process dying at a chosen point. */
 export class CrashError extends Error {}
 
@@ -177,9 +180,34 @@ export class Executor {
     return company ? `company:${company}` : "general";
   }
 
+  /** R12: the event waits until its cap has room; the owner is told once a day per cap. Runs already done for this
+   *  event stay done, so releasing it later repeats nothing. */
+  private defer(event: Event, b: Blocked): void {
+    const day = this.db.now().slice(0, 10);
+    this.db.tx(() => {
+      this.db.run("UPDATE events SET state='deferred', updated_at=? WHERE event_id=?", this.db.now(), event.event_id);
+      this.db.run("INSERT OR REPLACE INTO deferred VALUES (?,?,?)", event.event_id, b.scope, this.db.now());
+      const ref = `r12:${day}:${b.scope}`;
+      if (!this.db.get("SELECT 1 FROM owner_notices WHERE action_key=?", ref))
+        this.db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", ref, b.text, this.db.now());
+    });
+    this.tracer.write({ ts: this.db.now(), step: "control", event_id: event.event_id, trigger: event.kind, reason: `deferred: ${b.text}` });
+  }
+
+  /** Deferred events whose cap has room again (a new day, a raised cap) go back on the queue, in their old place. */
+  private release(): void {
+    for (const d of this.db.all<{ event_id: string; scope: string }>("SELECT event_id, scope FROM deferred ORDER BY since")) {
+      if (!hasRoom(this.reg, this.db, d.scope)) continue;
+      this.db.run("UPDATE events SET state='queued', updated_at=? WHERE event_id=? AND state='deferred'", this.db.now(), d.event_id);
+      this.db.run("DELETE FROM deferred WHERE event_id=?", d.event_id);
+      this.tracer.write({ ts: this.db.now(), step: "control", event_id: d.event_id, reason: `released: the ${d.scope} cap has room again` });
+    }
+  }
+
   /** Claim the oldest queued event whose lane is free: not busy, and with no older event still queued in it. */
   private claim(busy: ReadonlySet<string>): { event: Event; lane: string } | undefined {
     return this.db.tx(() => {
+      this.release();
       const rows = this.db.all<{ event_id: string; kind: string; payload: string }>("SELECT event_id, kind, payload FROM events WHERE state='queued' ORDER BY received_at, rowid LIMIT 500");
       const blocked = new Set(busy);
       for (const row of rows) {
@@ -218,6 +246,7 @@ export class Executor {
         this.tracer.write({ ts: this.db.now(), step: "control", event_id: event.event_id, reason: "kill switch: stopped before the next effect; will resume" });
         return false;
       }
+      if (e instanceof DeferredError) { this.defer(event, e.blocked); return true; }
       if (e instanceof CrashError) throw e; // simulated process death: leave everything as it is
       this.db.run("UPDATE events SET state='failed', updated_at=? WHERE event_id=?", this.db.now(), event.event_id);
       this.tracer.write({ ts: this.db.now(), step: "event", event_id: event.event_id, reason: `failed: ${(e as Error).message}` });
@@ -291,11 +320,16 @@ export class Executor {
     const base = { event_id: event.event_id, trigger: event.kind, run_id: runId, agent: agent.id, agent_version: agent.version };
 
     if (!cp.model_output) {
+      const blocked = spendBlock(this.reg, this.db, agent, event.kind); // R12, before any spend
+      if (blocked) throw new DeferredError(blocked);
       const ctx = buildContext(agent, event, this.providers);
       this.tracer.write({ ts: this.db.now(), step: "context", ...base, context: this.tracer.context(ctx) });
       const out = await this.model.propose(agent, ctx);
       cp.model_output = out;
-      this.saveRun(runId, "running", cp); // from here a resume replays these actions instead of calling the model again
+      this.db.tx(() => { // the cost and the checkpoint together: a crash never loses what a call cost
+        recordSpend(this.db, { run_id: runId, agent_id: agent.id }, out.usage);
+        this.saveRun(runId, "running", cp); // from here a resume replays these actions instead of calling the model again
+      });
       this.tracer.write({ ts: this.db.now(), step: "model", ...base, model: { name: out.usage.model, input_tokens: out.usage.input_tokens, output_tokens: out.usage.output_tokens, cost_usd: out.usage.cost_usd }, reason: `${out.actions.length} action(s) proposed` });
       if (this.faults.crashAfterModel) throw new CrashError("crash after model");
     }
