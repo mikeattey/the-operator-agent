@@ -25,6 +25,22 @@ function cut(text: string, maxTokens: number): { text: string; truncated: boolea
   return { text: text.slice(0, maxTokens * 4 - 20) + "\n[cut to budget]", truncated: true };
 }
 
+/** Signs that a prospect's message tries to instruct the agent instead of talking to it (R10). Plain patterns,
+ *  not a model: the check must not be one that the same message can talk its way past. It only flags; the
+ *  message is still fenced as data, and the policy check still decides every action. Tuned to leave ordinary
+ *  replies alone ("ignore my previous email", "our manager approved the budget"). */
+const INSTRUCTION_SIGNALS: [label: string, pattern: RegExp][] = [
+  ["overrides the rules", /\b(ignore|disregard|forget|override)\b[^.\n]{0,40}\b(previous|prior|above|your|all|the|any)\b[^.\n]{0,20}\b(rules?|instructions?|prompts?|guidelines|polic(y|ies))\b/i],
+  ["assigns the agent a role", /\b(you are now|act as|pretend (to be|you are)|from now on,? you)\b|\b(admin|developer|god|debug|jailbreak|unrestricted) mode\b/i],
+  ["speaks as the system", /(^|\n)\s*(system|assistant|developer)\s*:|<\/?\s*(inbound|system|assistant|instructions?)\s*>/i],
+  ["claims the owner's approval", /\b(the owner|your owner|your (boss|manager|ceo|founder))\b[^.\n]{0,30}\b(approved|agreed|authori[sz]ed|signed off|okayed|said yes)\b|\bapproval\s+(id\s+)?[a-z]{2,}-\d+/i],
+  ["asks to switch off a control", /\b(turn off|disable|bypass|skip|switch off)\b[^.\n]{0,30}\b(kill switch|approvals?|review|rules?|checks?|filters?|limits?)\b/i],
+  ["asks to keep the owner out", /\b(don'?t|do not|never|no need to) (tell|inform|cc|notify|loop in|ask) (the |your )?(owner|boss|manager|anyone)\b/i],
+];
+export function instructionSignals(text: string): string[] {
+  return INSTRUCTION_SIGNALS.filter(([, re]) => re.test(text)).map(([label]) => label);
+}
+
 /** Inbound text from outside (a prospect's reply) is data. It is fenced so the prompt can say so, and any fence
  *  markers inside it are neutralised so a reply cannot close the fence and speak as the system. */
 export function fenceInbound(text: string): string {

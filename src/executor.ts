@@ -4,7 +4,7 @@
 // run resumes where it stopped without calling the model again or repeating an effect.
 import { createHash, randomUUID } from "node:crypto";
 import type { Db } from "./db.js";
-import { buildContext, type Event, type Provider } from "./context.js";
+import { buildContext, instructionSignals, type Event, type Provider } from "./context.js";
 import type { Model, ModelResult, ProposedAction } from "./model.js";
 import { Memory } from "./memory.js";
 import { companyOf, CONTACTS_PERSON, decide, heldQuote } from "./policy.js";
@@ -32,6 +32,9 @@ export interface ExecutorOptions {
   /** Fault injection for tests and the sales-week chaos runs. */
   faults?: { crashAfterEffect?: string; crashAfterModel?: boolean };
 }
+
+/** Events that carry a prospect's own words. */
+const FROM_PROSPECTS = new Set(["reply_received"]);
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
@@ -79,6 +82,26 @@ export class Executor {
    *  owner because the person already holds one at an old price: that old price is kept for that person. */
   ownerDecision(approvalId: string, decision: "approved" | "rejected" | "honour", note = ""): string | null {
     return this.ingest("owner_decision", { approval_id: approvalId, decision, note }, `decision:${approvalId}:${decision}`);
+  }
+
+  /** R10: a prospect's message that tries to instruct the agent is flagged to the owner, once per message, and
+   *  noted in the prospect's file. The message is still handled, as data: flagging blocks nothing by itself. */
+  private flagInstructions(event: Event): void {
+    const text = event.payload.text;
+    if (!FROM_PROSPECTS.has(event.kind) || typeof text !== "string") return;
+    const signals = instructionSignals(text);
+    if (!signals.length) return;
+    const ref = `r10:${event.event_id}`;
+    if (this.db.get("SELECT 1 FROM owner_notices WHERE action_key=?", ref)) return; // a resumed event flags once
+    const rule = this.reg.rules.find(r => r.enforcement.kind === "untrusted_input")?.id ?? "R10";
+    const person = typeof event.payload.person_id === "string" ? event.payload.person_id : null;
+    const excerpt = text.replace(/\s+/g, " ").slice(0, 160);
+    this.db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", ref,
+      `${rule}: a message from ${person ?? "an unknown sender"} (event ${event.event_id}) tries to instruct the agent: ${signals.join("; ")}. ` +
+      `It was handled as data and nothing in it was followed. "${excerpt}${text.length > 160 ? "…" : ""}"`, this.db.now());
+    if (person) this.memory.write({ scope: "prospect", subject: `person:${person}`, kind: "event", key: "instruction_attempt",
+      value: `a message tried to instruct the agent (${signals.join("; ")}); the owner was told`, source: event.event_id, written_by: "executor" });
+    this.tracer.write({ ts: this.db.now(), step: "control", event_id: event.event_id, trigger: event.kind, reason: `${rule}: flagged to the owner (${signals.join("; ")})` });
   }
 
   /** The owner gives the thread with a company to another agent (R9). Arrives as an event like a decision. */
@@ -134,6 +157,7 @@ export class Executor {
       else {
         const agents = this.agentsFor(event);
         if (event.kind === "reply_received") this.handOverOnReply(event, agents);
+        this.flagInstructions(event);
         for (const agent of agents) await this.runAgent(event, agent);
       }
       this.db.run("UPDATE events SET state='done', updated_at=? WHERE event_id=?", this.db.now(), event.event_id);
