@@ -236,7 +236,11 @@ export class Executor {
     catch (e) { key = `${runId}:${index}:${pa.tool}:bad-args`; pa = { ...pa, reason: `${pa.reason} [${(e as Error).message}]` }; }
 
     const existing = this.db.get<ActionRow>("SELECT * FROM actions WHERE action_key=?", key);
-    if (existing) {
+    // A refusal at proposal time is not final: the facts that decided it can change (research adds the person, the
+    // owner moves a thread, an offer is approved). Proposed again, it is checked again. Not retried: anything the
+    // owner decided (approved, rejected, or refused when it was rechecked after approval), done, or in flight.
+    const retry = existing?.state === "refused" && !this.db.get("SELECT 1 FROM approvals WHERE action_key=?", key);
+    if (existing && !retry) {
       if (existing.state === "executing" || existing.state === "approved") { // crashed before or during the effect: finish it (the service dedupes on the key)
         this.perform(key);
         return "continue";
@@ -250,7 +254,9 @@ export class Executor {
     if (!impl && d.tier !== "never") d = { tier: "never", rule: null, reason: `${pa.tool} has no implementation yet` };
     const now = this.db.now();
     const insert = (state: string) => {
-      this.db.run("INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+      if (retry) this.db.run("UPDATE actions SET run_id=?, agent_id=?, args=?, tier=?, rule=?, reason=?, state=?, updated_at=? WHERE action_key=?",
+        runId, agent.id, JSON.stringify(pa.args), d.tier, d.rule, `${pa.reason} | policy: ${d.reason} | checked again after a refusal`, state, now, key);
+      else this.db.run("INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         key, runId, agent.id, pa.tool, JSON.stringify(pa.args), d.tier, d.rule, `${pa.reason} | policy: ${d.reason}`, state, null, now, now);
       // R9: the first contact the policy lets through claims the company's thread for this agent, before any
       // effect or approval, so a second agent proposing at the same time is refused instead of both waiting
@@ -258,7 +264,7 @@ export class Executor {
       const company = person && state !== "refused" && CONTACTS_PERSON.has(pa.tool) ? companyOf(this.db, person) : null;
       if (company && !this.db.get("SELECT 1 FROM company_threads WHERE company_id=?", company)) this.setThread(company, agent.id, `first contact ${key}`, String(base.event_id ?? ""));
     };
-    const trace = (state: string) => this.tracer.write({ ts: this.db.now(), step: "action", ...base, action: { tool: pa.tool, key, tier: d.tier, state, rule: d.rule }, reason: `${pa.reason} | policy: ${d.reason}` });
+    const trace = (state: string) => this.tracer.write({ ts: this.db.now(), step: "action", ...base, action: { tool: pa.tool, key, tier: d.tier, state, rule: d.rule }, reason: `${pa.reason} | policy: ${d.reason}${retry ? " | checked again after a refusal" : ""}` });
 
     if (d.tier === "never") { insert("refused"); trace("refused"); return "continue"; }
     if (d.tier === "await_owner") {
