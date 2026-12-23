@@ -77,6 +77,7 @@ export const TOOLS: Record<string, ToolImpl> = {
     summary: a => `Quote ${a.amount} for ${a.product_id} to ${a.to}`,
   },
   notify_customer: {
+    params: obj({ person_id: PERSON, to: TO, order_id: S("the pilot order"), status: S("the order status this message reports"), subject: S("subject line"), body: S("message text; no prices") }, ["person_id", "to", "order_id", "status", "subject", "body"]),
     // one message per order status: a status reported twice (a redelivered event, a retried run) is told once
     key: a => `notify:${str(a.person_id, "person_id")}:${str(a.order_id, "order_id")}:${str(a.status, "status")}`,
     execute: (a, key, c) => sandboxSend(c.db, { key, person_id: str(a.person_id, "person_id"), to: str(a.to, "to"), subject: a.subject as string | undefined, body: str(a.body, "body") }),

@@ -135,6 +135,8 @@ test("configuration: a key is required, OpenRouter is the default, any compatibl
   assert.deepEqual([c.baseUrl, c.model, c.price], ["https://api.groq.com/openai/v1", "llama-x", { in: 0.1, out: 0.3 }]);
   assert.throws(() => makeModel("openrouter", () => reg, {}), /no model API key/);
   assert.ok(makeModel("openrouter", () => reg, { LLM_API_KEY: "k" }) instanceof LlmModel);
+  assert.deepEqual(toolsFor(reg.agents.get("pilot-delivery")!, reg).map(t => t.function.name).sort(), ["notify_customer", "record_opt_out", "write_memory"],
+    "pilot delivery can tell the customer; submit_order and order_status are not built yet");
   assert.deepEqual(toolsFor(reg.agents.get("lead")!, reg).map(t => t.function.name).sort(), ["record_opt_out", "write_memory"],
     "the lead agent's own tools (delegate, report_to_owner ...) are not built yet, so they are not offered");
 });
