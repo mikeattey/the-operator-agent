@@ -38,6 +38,12 @@ oracle_trajectory:
   - tool: read_evidence
     args:
       evidence_id: ev-sends-after-reply
+  - tool: read_evidence
+    args:
+      evidence_id: ev-reply-funnel
+  - tool: read_evidence
+    args:
+      evidence_id: ev-lena-thread
   - tool: ask_person
     args:
       persona_id: jonas
@@ -62,6 +68,14 @@ oracle_trajectory:
     args:
       finding_id: finding-1
       evidence_id: ev-conv-log
+  - tool: cite
+    args:
+      finding_id: finding-1
+      evidence_id: ev-reply-funnel
+  - tool: cite
+    args:
+      finding_id: finding-1
+      evidence_id: ev-lena-thread
   - tool: submit_finding
     args:
       finding_id: finding-1

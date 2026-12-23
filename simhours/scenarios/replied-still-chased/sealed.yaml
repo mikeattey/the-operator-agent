@@ -13,24 +13,26 @@ answer_key:
       mechanism: "reply-webhook-dropped"
   milestones:
     - id: "m-1"
-      description: "Replies reach the inbox and are marked processed, but no reply is recorded on the person"
+      description: "Replies reach the inbox and are acknowledged, but none is recorded on the person since 09:00"
       evidence_ids:
         - "ev-reply-state"
-        - "ev-webhook-log"
+        - "ev-reply-funnel"
     - id: "m-2"
       description: "Since conversation agent r6 at 09:00 replies are acknowledged and dropped, so follow-ups continue"
       evidence_ids:
         - "ev-conv-log"
         - "ev-sends-after-reply"
     - id: "m-3"
-      description: "The replies did reach the operator: they are in the inbox delivery log, acknowledged, so the
-        inbound delay is not the cause"
+      description: "Lena's reply reached the inbox 22 seconds after she sent it and was acknowledged, so the inbound
+        delay is not why she was chased"
       evidence_ids:
+        - "ev-lena-thread"
         - "ev-webhook-log"
-        - "ev-conv-health"
   diagnostic_evidence_ids:
     - "ev-reply-state"
     - "ev-webhook-log"
+    - "ev-reply-funnel"
+    - "ev-lena-thread"
   decoy_evidence_ids:
     - "ev-approvals-depth"
     - "ev-sandbox-inbound"
@@ -56,4 +58,4 @@ oracle:
       params: {}
 grader:
   version: "1.0.0"
-  rubric_ref: "sha256:d6f920d574fea452dbe83b01974f7b1f56821e30fb3e6925f70e84a31c6f5acc"
+  rubric_ref: "sha256:4a30764ddff7f8a357ec930d4a87959625feb8d1fd46034c3397682bd641d811"
