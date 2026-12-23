@@ -62,8 +62,8 @@ test("the request carries the filled prompt, the fenced context, the agent's mod
   assert.match(user, /### inbound_message \(full\)\n<inbound>\nWhat would a pilot cost\?\n<\/inbound>/);
 
   const offered = body.tools.map((t: any) => t.function.name).sort();
-  assert.deepEqual(offered, ["draft_message", "quote_price", "record_opt_out", "send_message", "write_memory"],
-    "implemented tools only, and never the one that is always refused");
+  assert.deepEqual(offered, ["draft_message", "hand_to_owner", "quote_price", "record_opt_out", "request_owner_approval", "send_message", "update_pipeline_stage", "write_memory"],
+    "implemented tools only; not the one that is always refused, not read_memory (the context carries it), not book_call while the owner has no open slots");
   const quote = body.tools.find((t: any) => t.function.name === "quote_price").function;
   assert.match(quote.description, /\(policy: await_owner\)$/);
   assert.ok(quote.parameters.required.includes("reason") && quote.parameters.required.includes("amount"));
@@ -135,10 +135,12 @@ test("configuration: a key is required, OpenRouter is the default, any compatibl
   assert.deepEqual([c.baseUrl, c.model, c.price], ["https://api.groq.com/openai/v1", "llama-x", { in: 0.1, out: 0.3 }]);
   assert.throws(() => makeModel("openrouter", () => reg, {}), /no model API key/);
   assert.ok(makeModel("openrouter", () => reg, { LLM_API_KEY: "k" }) instanceof LlmModel);
-  assert.deepEqual(toolsFor(reg.agents.get("pilot-delivery")!, reg).map(t => t.function.name).sort(), ["notify_customer", "record_opt_out", "write_memory"],
+  assert.deepEqual(toolsFor(reg.agents.get("pilot-delivery")!, reg).map(t => t.function.name).sort(), ["notify_customer", "record_opt_out", "request_owner_approval", "update_pipeline_stage", "write_memory"],
     "pilot delivery can tell the customer; submit_order and order_status are not built yet");
-  assert.deepEqual(toolsFor(reg.agents.get("lead")!, reg).map(t => t.function.name).sort(), ["record_opt_out", "write_memory"],
-    "the lead agent's own tools (delegate, report_to_owner ...) are not built yet, so they are not offered");
+  const withSlots = { ...reg, owners: new Map([...reg.owners].map(([k, o]) => [k, { ...o, open_slots: ["2026-12-30T10:00:00Z"] }])) };
+  assert.ok(toolsFor(reg.agents.get("conversation")!, withSlots).some(t => t.function.name === "book_call"), "offered once the owner has open slots");
+  assert.deepEqual(toolsFor(reg.agents.get("lead")!, reg).map(t => t.function.name).sort(), ["delegate", "record_opt_out", "report_to_owner", "request_owner_approval", "update_pipeline_stage", "write_memory"],
+    "record_forecast is not built yet, so it is not offered");
 });
 
 test("end to end: the model's proposal goes through the policy check and waits for the owner", async () => {

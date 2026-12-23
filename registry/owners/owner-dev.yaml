@@ -21,6 +21,8 @@ approves:
   - action: submit_order
     note: every pilot order
 stand_in: null
+open_slots: []          # R14: UTC start times you can take a call, e.g. "2026-12-28T10:00:00Z"; agents book only these
+call_minutes: 30
 voice:
   tone: plain, direct, technical; short sentences; no hype
   sign_off: "Michael"

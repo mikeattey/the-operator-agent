@@ -76,6 +76,7 @@ export function userMessage(ctx: BuiltContext): string {
 export function toolsFor(agent: Agent, reg: Registry, tools: Record<string, ToolImpl> = TOOLS): ToolDef[] {
   return agent.tools
     .filter(t => tools[t.name]?.params && effectiveTier(reg, agent.id, t.name) !== "never")
+    .filter(t => t.name !== "book_call" || ([...reg.owners.values()][0]?.open_slots.length ?? 0) > 0) // R14: no open slots, nothing to book
     .map(t => {
       const params = tools[t.name].params as { properties?: Record<string, unknown>; required?: string[] };
       return {

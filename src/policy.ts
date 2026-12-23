@@ -148,6 +148,22 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
     }
   }
 
+  if (tool === "book_call") {
+    // R14: only the owner's open slots, in the future, not already taken
+    const r14 = reg.rules.find(r => r.enforcement.kind === "tier" && r.enforcement.tool === "book_call")?.id ?? "R14";
+    const owner = [...reg.owners.values()][0];
+    const slot = String(args.slot ?? "");
+    const at = Date.parse(slot);
+    const open = (owner?.open_slots ?? []).some(s => Date.parse(s) === at);
+    if (!owner?.open_slots.length) tighten("never", r14, "the owner has no open slots: hand to the owner instead");
+    else if (Number.isNaN(at) || !open) tighten("never", r14, `${slot || "(no slot)"} is not one of the owner's open slots`);
+    else if (at <= Date.parse(db.now())) tighten("never", r14, `${slot} is in the past`);
+    else {
+      const taken = db.get<{ person_id: string }>("SELECT person_id FROM calls WHERE slot=?", new Date(at).toISOString());
+      if (taken) tighten("never", r14, `${slot} is already booked (${taken.person_id})`);
+    }
+  }
+
   if (tool === "offer_discount") {
     // R5: only discounts the product entry lists may even go to the owner
     const product = typeof args.product_id === "string" ? reg.products.get(args.product_id) : undefined;
