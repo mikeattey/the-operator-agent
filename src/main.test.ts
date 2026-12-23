@@ -88,7 +88,7 @@ test("bad input is refused with a reason and a non-zero exit code", () => {
   }
   assert.equal(owner(o).code, 1, "no command prints the usage and fails");
   assert.deepEqual(owner(o, "help").code, 0);
-  assert.throws(() => makeModel("claude"), /not available yet/);
+  assert.throws(() => makeModel("gpt-9"), /not available; use OPERATOR_MODEL=dry-run or OPERATOR_MODEL=openrouter/);
 });
 
 test("the loop keeps polling until it is stopped, then closes cleanly", async () => {

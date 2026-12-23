@@ -19,8 +19,13 @@ Work in progress. Full README, OFFER.md, RULES.md, ARCHITECTURE.md and the rest 
 
 Both sides share `data/operator.db` (git-ignored); traces go to `data/traces/`. Owner commands only queue
 events or flip the kill switch: the loop is the one place effects happen. Settings come from the environment:
-`OPERATOR_DB`, `OPERATOR_TRACES` (`off` to disable), `OPERATOR_ROOT`, `OPERATOR_MODEL` (only `dry-run` so far:
-agents get their context and propose nothing).
+`OPERATOR_DB`, `OPERATOR_TRACES` (`off` to disable), `OPERATOR_ROOT`, `OPERATOR_MODEL`.
+
+Models (`OPERATOR_MODEL`): `dry-run` builds each agent's context and proposes nothing, for free. `openrouter`
+calls a real model through any OpenAI-compatible API (OpenRouter by default; `LLM_BASE_URL` for another), one
+call per agent turn, with the agent's tools offered as function calls. Copy `.env.example` to `.env` (git-ignored)
+and set `LLM_API_KEY`; `LLM_MODEL` puts every agent on one model, otherwise each agent's registry entry names it.
+Every proposal still goes through the policy check; cost and tokens of each call are in the trace.
 
 ## Branches
 
