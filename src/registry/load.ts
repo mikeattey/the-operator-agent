@@ -1,6 +1,7 @@
 // Loads and checks the registries. Nothing reads a registry entry except through loadRegistry():
 // an entry that fails its schema, or a cross-reference that does not resolve, stops the load.
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
@@ -192,4 +193,55 @@ export function effectiveTier(reg: Registry, agentId: string, tool: string): Tie
     tier = stricter(tier, r.enforcement.tier);
   }
   return tier;
+}
+
+/** Every file the registry is built from, for change detection: the registry folder and the agents' prompts. */
+function registryFiles(root: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const f of readdirSync(dir).sort()) {
+      const p = join(dir, f);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (/\.(ya?ml|md)$/.test(f)) out.push(p);
+    }
+  };
+  walk(resolve(root, "registry"));
+  walk(resolve(root, "prompts"));
+  return out;
+}
+
+function fingerprint(root: string): string {
+  const h = createHash("sha256");
+  for (const f of registryFiles(root)) h.update(f).update("\0").update(readFileSync(f)).update("\0");
+  return h.digest("hex");
+}
+
+export interface RegistrySource {
+  /** The registry as the files say now. Reloads only when a file changed; an invalid edit keeps the last good registry. */
+  (): Registry;
+  /** The problems of the last edit that failed its check, or null when the files on disk are the registry in use. */
+  readonly invalid: string[] | null;
+}
+
+/** A registry that follows edits to its files, so an owner's change (a new price, a new rule) holds from the next
+ *  check on, without a restart. The first load must succeed; later an invalid edit is never read: the last good
+ *  registry stays in use and `invalid` names the problems until the files are fixed. */
+export function registrySource(root: string): RegistrySource {
+  let current = loadRegistry(root);
+  let seen = fingerprint(root);
+  let invalid: string[] | null = null;
+  const get = (() => {
+    const now = fingerprint(root);
+    if (now === seen) return current;
+    seen = now;
+    try { current = loadRegistry(root); invalid = null; }
+    catch (e) {
+      if (!(e instanceof RegistryError)) throw e;
+      invalid = e.problems;
+    }
+    return current;
+  }) as RegistrySource;
+  Object.defineProperty(get, "invalid", { get: () => invalid });
+  return get;
 }

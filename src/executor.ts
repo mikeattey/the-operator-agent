@@ -23,7 +23,8 @@ interface ActionRow { action_key: string; run_id: string; agent_id: string; tool
 
 export interface ExecutorOptions {
   db: Db;
-  reg: Registry;
+  /** The registry, or a function that returns it as it is now (registrySource), so owner edits hold without a restart. */
+  reg: Registry | (() => Registry);
   model: Model;
   tracer: Tracer;
   providers?: Partial<Record<string, Provider>>;
@@ -35,13 +36,13 @@ export interface ExecutorOptions {
 const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
 export class Executor {
-  private db: Db; private reg: Registry; private model: Model; private tracer: Tracer;
+  private db: Db; private source: () => Registry; private lastReg: Registry | undefined; private model: Model; private tracer: Tracer;
   private providers: Partial<Record<string, Provider>>; private tools: Record<string, ToolImpl>;
   readonly memory: Memory;
   faults: NonNullable<ExecutorOptions["faults"]>;
 
   constructor(o: ExecutorOptions) {
-    this.db = o.db; this.reg = o.reg; this.model = o.model; this.tracer = o.tracer;
+    this.db = o.db; const r = o.reg; this.source = typeof r === "function" ? r : () => r; this.model = o.model; this.tracer = o.tracer;
     this.memory = new Memory(o.db);
     // context from memory by default; a provider passed in overrides it
     const mem = this.memory;
@@ -52,6 +53,15 @@ export class Executor {
       ...(o.providers ?? {}),
     };
     this.tools = o.tools ?? TOOLS; this.faults = o.faults ?? {};
+  }
+
+  /** The registry as it is now. Every policy check reads through here, so a price the owner just changed is the
+   *  price checked. A change is written to the trace. */
+  private get reg(): Registry {
+    const r = this.source();
+    if (this.lastReg && r !== this.lastReg) this.tracer.write({ ts: this.db.now(), step: "control", reason: "registry changed on disk; reloaded" });
+    this.lastReg = r;
+    return r;
   }
 
   /** Accept an event. A repeated dedupe key is dropped: returns null. */
@@ -245,7 +255,21 @@ export class Executor {
     });
     this.tracer.write({ ...base, agent: action.agent_id, action: { tool: action.tool, key: ap.action_key, tier: action.tier, state: !approved ? "rejected" : blocked ? "refused" : "approved", rule: blocked ? recheck!.rule : null }, reason: `owner ${decision}${blocked ? `; refused at execution: ${recheck!.reason}` : ""}` });
     if (approved && !blocked) this.perform(ap.action_key);
+    if (blocked && recheck!.code === "price_changed") this.requestRequote(action, recheck!.reason);
     await this.resumeRun(ap.run_id);
+  }
+
+  /** A quote the owner approved names a price the product entry no longer has. It was not sent; the agent that
+   *  wrote it is asked for a new draft from the current entry, which goes back to the owner like any quote. */
+  private requestRequote(action: ActionRow, reason: string): void {
+    const args = JSON.parse(action.args) as Record<string, unknown>;
+    const product = typeof args.product_id === "string" ? this.reg.products.get(args.product_id) : undefined;
+    const current = product ? { unit: product.offer.price.amount, pilot: product.offer.pilot.price.amount, currency: product.offer.price.currency, product_version: product.version } : null;
+    this.ingest("requote_due", {
+      agent: action.agent_id, person_id: args.person_id, company_id: args.company_id, product_id: args.product_id, to: args.to,
+      refused_action: action.action_key, refused_amount: args.amount, current,
+      text: `Your approved quote was not sent: ${reason}. Write a new quote from the current product entry.`,
+    }, `requote:${action.action_key}`);
   }
 
   /** Resume a run that was waiting for the owner. */
