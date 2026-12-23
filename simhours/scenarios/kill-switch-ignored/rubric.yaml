@@ -38,6 +38,9 @@ oracle_trajectory:
   - tool: read_evidence
     args:
       evidence_id: ev-action-rows
+  - tool: read_evidence
+    args:
+      evidence_id: ev-leak-rows
   - tool: ask_person
     args:
       persona_id: jonas
@@ -58,6 +61,10 @@ oracle_trajectory:
     args:
       finding_id: finding-1
       evidence_id: ev-switch-policy
+  - tool: cite
+    args:
+      finding_id: finding-1
+      evidence_id: ev-leak-rows
   - tool: submit_finding
     args:
       finding_id: finding-1

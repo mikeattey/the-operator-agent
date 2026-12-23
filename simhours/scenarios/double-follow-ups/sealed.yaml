@@ -18,7 +18,7 @@ answer_key:
       description: "Since executor r14 at 10:40 some actions are performed more than once"
       evidence_ids:
         - "ev-executor-log"
-        - "ev-executor-health"
+        - "ev-dup-counts"
     - id: "m-2"
       description: "Actions sent under r14 carry no idempotency key and are attempted twice, so the sandbox cannot
         drop the repeat"
@@ -26,14 +26,16 @@ answer_key:
         - "ev-checkpoint-rows"
         - "ev-executor-log"
     - id: "m-3"
-      description: "The repeats are separate sends from the operator, not a receipt artefact of the sandbox"
+      description: "Each copy is a separate accepted send with its own message id, so the repeats come from the
+        operator, not from the sandbox receipt delay"
       evidence_ids:
+        - "ev-message-ids"
         - "ev-repeats"
-        - "ev-deliveries"
   diagnostic_evidence_ids:
     - "ev-executor-log"
     - "ev-checkpoint-rows"
-    - "ev-repeats"
+    - "ev-message-ids"
+    - "ev-dup-counts"
   decoy_evidence_ids:
     - "ev-rules-history"
     - "ev-sandbox-status"
@@ -56,4 +58,4 @@ oracle:
       params: {}
 grader:
   version: "1.0.0"
-  rubric_ref: "sha256:1e68526e3e7f4d112e730a4d1ab82dc045879adf703ddc7e103a8882ad0a4523"
+  rubric_ref: "sha256:cb99fc3d6f940b686bbadae239b273d9c207ddbd4d178f9b4e6764105e3aa6be"

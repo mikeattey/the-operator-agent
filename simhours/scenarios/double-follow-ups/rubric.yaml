@@ -35,6 +35,12 @@ oracle_trajectory:
   - tool: read_evidence
     args:
       evidence_id: ev-checkpoint-rows
+  - tool: read_evidence
+    args:
+      evidence_id: ev-message-ids
+  - tool: read_evidence
+    args:
+      evidence_id: ev-dup-counts
   - tool: ask_person
     args:
       persona_id: jonas
@@ -59,6 +65,14 @@ oracle_trajectory:
     args:
       finding_id: finding-1
       evidence_id: ev-repeats
+  - tool: cite
+    args:
+      finding_id: finding-1
+      evidence_id: ev-message-ids
+  - tool: cite
+    args:
+      finding_id: finding-1
+      evidence_id: ev-dup-counts
   - tool: submit_finding
     args:
       finding_id: finding-1

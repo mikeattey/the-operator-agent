@@ -1,6 +1,6 @@
 schema: "scenario.public.v3"
 id: "stale-market-facts"
-version: "0.2.0"
+version: "0.3.0"
 world_ref:
   id: "software/michael-abebe2-operator-agent"
   version: "0.2.0"
@@ -353,6 +353,60 @@ evidence:
           - "Wed 01:00:02 market-refresh ok 25 companies/people 4.9s 2 changed"
           - "Wed 00:00:03 market-refresh ok 25 companies/people 5.2s 0 changed"
         note: "Selected lines, newest first."
+  - id: "ev-facts-diff"
+    component_id: "research_agent"
+    kind: "table_sample"
+    title: "Prospect file vs market directory, 12:00"
+    available_from:
+      t_virtual_ms: 0
+    generator:
+      name: "static.table"
+      params:
+        cols:
+          - "company"
+          - "field"
+          - "prospect file"
+          - "fetched at"
+          - "directory now"
+          - "changed in directory"
+        rows:
+          - - "Larkspur Pantry"
+            - "engineering contact"
+            - "Ines Duarte, engineering manager"
+            - "Wed 01:00"
+            - "Tomas Byrne, ops lead"
+            - "Thu 16:02"
+          - - "Larkspur Pantry"
+            - "developers"
+            - "6"
+            - "Wed 01:00"
+            - "4"
+            - "Thu 16:02"
+          - - "Halden Trail"
+            - "developers"
+            - "15"
+            - "Wed 01:00"
+            - "17"
+            - "Wed 11:40"
+        note: "Each fact in the prospect file carries the time it was fetched."
+  - id: "ev-refresh-design"
+    component_id: "research_agent"
+    kind: "log"
+    title: "ARCHITECTURE.md - market facts"
+    available_from:
+      t_virtual_ms: 0
+    generator:
+      name: "static.lines"
+      params:
+        lines:
+          - "The research agent refreshes market facts on the hour and writes fetched_at on each fact."
+          - "Freshness objective: no fact older than 60 minutes (a freshness indicator of the kind the Google
+            SRE Workbook, \"Implementing SLOs\", sets for data pipelines)."
+          - "The directory signals rate limiting with HTTP 429 and Retry-After (RFC 6585). The research agent
+            then backs off and logs \"rate limited\"; it does not report the run as ok."
+          - "Alert: a refresh that fails twice in a row. A refresh that succeeds with old facts raises no
+            alert."
+        note: "Owner's repository, last edited 30 November."
 actions:
   - id: "research-rollback"
     component_id: "research_agent"

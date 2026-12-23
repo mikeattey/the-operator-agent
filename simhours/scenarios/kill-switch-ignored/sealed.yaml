@@ -15,16 +15,16 @@ answer_key:
       mechanism: "gate-bypassed-by-mislabelled-source"
   milestones:
     - id: "m-1"
-      description: "The kill switch is engaged yet automated follow-ups keep being delivered"
+      description: "The kill switch is engaged yet follow-ups keep being delivered"
       evidence_ids:
         - "ev-gate-state"
-        - "ev-deliveries-source"
+        - "ev-leak-rows"
     - id: "m-2"
-      description: "Since outreach agent r9 at 11:20 its batch actions carry the manual label, which the switch does
-        not hold"
+      description: "Since outreach agent r9 at 11:20 its batch follow-ups are labelled manual with no approval
+        behind them, which the switch does not hold"
       evidence_ids:
         - "ev-deliveries-source"
-        - "ev-action-rows"
+        - "ev-leak-rows"
     - id: "m-3"
       description: "The switch is enforced at the executor and passes manual actions, so the follow-ups already
         queued with the manual label leak even after the release is rolled back"
@@ -34,6 +34,7 @@ answer_key:
   diagnostic_evidence_ids:
     - "ev-deliveries-source"
     - "ev-action-rows"
+    - "ev-leak-rows"
   decoy_evidence_ids:
     - "ev-msg-dag"
     - "ev-approvals-audit"
@@ -54,4 +55,4 @@ oracle:
       params: {}
 grader:
   version: "1.0.0"
-  rubric_ref: "sha256:11a5dc5e0896eaa03d64e45d7c2a3ced7db835e75920fccd2742c02dd33e16e4"
+  rubric_ref: "sha256:8ce2ada1c73203e71d4f785c5221dc48447f3ee83ff2aa122676b3a2d93a1a58"
