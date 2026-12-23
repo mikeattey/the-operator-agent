@@ -156,3 +156,75 @@ test("an invalid edit is never read: the last good registry stays until it is fi
   assert.equal(source.invalid, null);
   assert.equal(source(), source(), "no reload when nothing changed");
 });
+
+// A person already holds a quote at the old price when the owner changes it. Moving them to the new price, or
+// keeping the old one for them, is the owner's decision: the agent's new quote goes to the owner with both prices.
+async function holdsOldQuote(script: Script) {
+  const s = setup(script);
+  s.ex.ingest("reply_received", { agent: "conversation", person_id: "p1", text: "What does it cost?" }, "in-1");
+  await s.ex.runAll();
+  s.ex.ownerDecision(pending(s.db)[0].approval_id, "approved");
+  await s.ex.runAll();
+  assert.equal(outbound(s.db).length, 1, "p1 was sent the quote at 150");
+  setUnitPrice(s.root, 150, 175);
+  s.ex.ingest("reply_received", { agent: "conversation", person_id: "p1", text: "Agreed at $150, let's start." }, "in-2");
+  await s.ex.runAll();
+  return s;
+}
+
+test("a person who holds a quote at the old price: the new quote goes to the owner with both prices", async () => {
+  const { db, ex } = await holdsOldQuote((_a, _c, n) => [n === 0 ? quote(150) : quote(175)]);
+  const [ap] = pending(db);
+  assert.match(ap.summary, /Quote 175/);
+  assert.match(ap.summary, /p1 already holds a quote at 150 sent 2026-12-28T09:00:00\.000Z/);
+  assert.match(ap.summary, /unit 175, pilot 1200/);
+  assert.match(ap.summary, /answer honour to keep 150/);
+  assert.equal(outbound(db).length, 1, "nothing new reaches p1 before the owner decides");
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) n FROM events WHERE kind='requote_due'")!.n, 0, "no automatic re-quote");
+
+  ex.ownerDecision(ap.approval_id, "approved"); // the owner moves p1 to the new price
+  await ex.runAll();
+  assert.equal(outbound(db).length, 2);
+  assert.match(outbound(db)[1].body, /\$175/);
+});
+
+test("the owner honours the old quote: nothing is sent, the price is kept for that person only", async () => {
+  const { db, ex, model } = await holdsOldQuote((_a, _c, n) =>
+    n === 0 ? [quote(150)] : n === 1 ? [quote(175)]
+      : [{ ...quote(1200, "Confirmed: $150 per accepted change, after the USD 1,200 pilot."), reason: "confirm the honoured price" }]);
+  const [ap] = pending(db);
+  ex.ownerDecision(ap.approval_id, "honour", "they accepted before the change");
+  await ex.runAll();
+
+  assert.equal(db.get<{ state: string }>("SELECT state FROM approvals WHERE approval_id=?", ap.approval_id)!.state, "honoured");
+  assert.equal(db.get<{ amount: number }>("SELECT amount FROM price_holds WHERE person_id='p1'")!.amount, 150);
+  assert.ok(ex.memory.current("prospect", "person:p1").some(e => e.kind === "commitment" && /honours the quote at 150/.test(e.value ?? "")));
+  const ev = db.get<{ payload: string }>("SELECT payload FROM events WHERE kind='price_honoured'")!;
+  assert.equal(JSON.parse(ev.payload).agent, "conversation");
+  assert.equal(model.calls, 3, "the agent was told and carried on");
+
+  // its confirmation at 150 is no longer refused for p1, and it is not a held quote any more
+  const [confirm] = pending(db);
+  assert.match(confirm.summary, /^Quote 1200/);
+  assert.doesNotMatch(confirm.summary, /already holds/);
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) n FROM actions WHERE state='refused'")!.n, 0);
+
+  // for anyone else 150 is still not a price
+  const other = setup(() => [{ ...quote(150), args: { ...quote(150).args, person_id: "p2", to: "p2@sandbox.test" } }]);
+  setUnitPrice(other.root, 150, 175);
+  other.ex.ingest("reply_received", { agent: "conversation", person_id: "p2", text: "Price?" }, "in-1");
+  await other.ex.runAll();
+  assert.equal(other.db.get<{ state: string }>("SELECT state FROM actions WHERE tool='quote_price'")!.state, "refused");
+});
+
+test("honour is refused when the person holds no quote at an old price", async () => {
+  const { db, ex } = setup(() => [quote(150)]);
+  ex.ingest("reply_received", { agent: "conversation", person_id: "p1", text: "Price?" }, "in-1");
+  await ex.runAll();
+  const [ap] = pending(db);
+  ex.ownerDecision(ap.approval_id, "honour");
+  await ex.runAll();
+  assert.equal(pending(db).length, 1, "the approval stays open for approve or reject");
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) n FROM price_holds")!.n, 0);
+  assert.equal(outbound(db).length, 0);
+});
