@@ -6,12 +6,23 @@ import { effectiveTier, type Registry } from "./registry/load.js";
 import type { Tier } from "./registry/schemas.js";
 import { stricter } from "./registry/tools.js";
 
-export interface Decision { tier: Tier; rule: string | null; reason: string }
+export interface Decision {
+  tier: Tier; rule: string | null; reason: string;
+  /** Set when a quote names a price the product entry no longer has: the executor then asks for a new draft. */
+  code?: "price_changed";
+}
 
 /** Tools whose effect reaches a person. */
 const CONTACTS_PERSON = new Set(["send_message", "quote_price", "offer_discount", "notify_customer", "book_call"]);
 export const SANDBOX_DOMAIN = "@sandbox.test";
 const DAY_MS = 86_400_000;
+
+/** Money amounts written in message text: "$150", "150 USD", "USD 1,200", "1200 dollars". */
+const MONEY = /(?:[$€£]\s?(\d[\d,]*(?:\.\d+)?))|(?:\b(\d[\d,]*(?:\.\d+)?)\s?(?:usd|eur|gbp|dollars?|euros?)\b)|(?:\b(?:usd|eur|gbp)\s?(\d[\d,]*(?:\.\d+)?))/gi;
+export function pricesIn(text: string): number[] {
+  return [...text.matchAll(MONEY)].map(m => Number((m[1] ?? m[2] ?? m[3]).replace(/,/g, "")));
+}
+const messageText = (args: Record<string, unknown>) => `${String(args.subject ?? "")}\n${String(args.body ?? "")}`;
 
 function ruleParams(reg: Registry, kind: string) {
   return reg.rules.find(r => r.enforcement.kind === kind);
@@ -61,15 +72,27 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
       tighten("never", ruleParams(reg, "evidence_required")?.id ?? "R8", `claim ${c} is not in product ${product.id}`);
   }
 
+  const priceRule = reg.rules.find(r => r.enforcement.kind === "tier" && r.enforcement.tool === "quote_price")?.id ?? "R4";
+  if (CONTACTS_PERSON.has(tool) && tool !== "quote_price" && tool !== "offer_discount") {
+    // R4: a price reaches a person only through quote_price, where it is checked against the product entry
+    const found = pricesIn(messageText(args));
+    if (found.length) tighten("never", priceRule, `${tool} names a price (${found.join(", ")}); prices go only through quote_price`);
+  }
+
   if (tool === "quote_price") {
     // R4: the price comes from the product entry, read now, and the offer must be owner-approved
     const product = typeof args.product_id === "string" ? reg.products.get(args.product_id) : undefined;
-    const rule = reg.rules.find(r => r.enforcement.kind === "tier" && r.enforcement.tool === "quote_price")?.id ?? "R4";
-    if (!product) tighten("never", rule, "quote without a product");
-    else if (product.offer.approved_on === null) tighten("never", rule, `offer for ${product.id} is not approved by the owner`);
+    if (!product) tighten("never", priceRule, "quote without a product");
+    else if (product.offer.approved_on === null) tighten("never", priceRule, `offer for ${product.id} is not approved by the owner`);
     else {
-      const amount = Number(args.amount), unit = product.offer.price.amount, pilot = product.offer.pilot.price.amount;
-      if (amount !== unit && amount !== pilot) tighten("never", rule, `price ${amount} is not in ${product.id} v${product.version} (unit ${unit}, pilot ${pilot})`);
+      const unit = product.offer.price.amount, pilot = product.offer.pilot.price.amount;
+      const listed = `${product.id} v${product.version} (unit ${unit}, pilot ${pilot})`;
+      const amount = Number(args.amount);
+      const stale = [amount, ...pricesIn(messageText(args))].filter(x => x !== unit && x !== pilot);
+      if (stale.length) {
+        tighten("never", priceRule, `price ${[...new Set(stale)].join(", ")} is not in ${listed}`);
+        if (d.rule === priceRule) d.code = "price_changed";
+      }
     }
   }
 
