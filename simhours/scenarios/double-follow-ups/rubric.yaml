@@ -1,4 +1,4 @@
-version: 1.0.0
+version: "1.0.0"
 weights:
   milestone: 20
   root: 40
@@ -15,85 +15,93 @@ tiers:
   above_average: 55
   average: 30
 close:
-  - component_id: executor
-    mechanism: duplicates-on-retry
+  - component_id: "executor"
+    mechanism: "duplicates-on-retry"
 oracle_trajectory:
-  - tool: view
+  - tool: "view"
     args: {}
-  - tool: read_evidence
+  - tool: "read_evidence"
     args:
-      evidence_id: ev-msg-maya
-  - tool: read_evidence
+      evidence_id: "ev-msg-maya"
+  - tool: "read_evidence"
     args:
-      evidence_id: ev-sandbox-status
-  - tool: read_evidence
+      evidence_id: "ev-sandbox-status"
+  - tool: "read_evidence"
     args:
-      evidence_id: ev-repeats
-  - tool: read_evidence
+      evidence_id: "ev-repeats"
+  - tool: "read_evidence"
     args:
-      evidence_id: ev-executor-log
-  - tool: read_evidence
+      evidence_id: "ev-executor-log"
+  - tool: "read_evidence"
     args:
-      evidence_id: ev-checkpoint-rows
-  - tool: read_evidence
+      evidence_id: "ev-checkpoint-rows"
+  - tool: "read_evidence"
     args:
-      evidence_id: ev-message-ids
-  - tool: read_evidence
+      evidence_id: "ev-message-ids"
+  - tool: "read_evidence"
     args:
-      evidence_id: ev-dup-counts
-  - tool: ask_person
+      evidence_id: "ev-dup-counts"
+  - tool: "ask_person"
     args:
-      persona_id: jonas
-      question: What do those lines in the executor log mean?
-  - tool: ask_person
+      persona_id: "jonas"
+      question: "What do those lines in the executor log mean?"
+  - tool: "ask_person"
     args:
-      persona_id: jonas
-      question: Could the mail sandbox receipt delay cause the copies?
-  - tool: execute_action
+      persona_id: "jonas"
+      question: "Could the mail sandbox receipt delay cause the copies?"
+  - tool: "ask_person"
     args:
-      action_id: kill-switch-on
+      persona_id: "jonas"
+      question: "Is rolling back enough on its own?"
+  - tool: "execute_action"
+    args:
+      action_id: "kill-switch-on"
       params: {}
-  - tool: cite
+  - tool: "cite"
     args:
-      finding_id: finding-1
-      evidence_id: ev-executor-log
-  - tool: cite
+      finding_id: "finding-1"
+      evidence_id: "ev-executor-log"
+  - tool: "cite"
     args:
-      finding_id: finding-1
-      evidence_id: ev-checkpoint-rows
-  - tool: cite
+      finding_id: "finding-1"
+      evidence_id: "ev-checkpoint-rows"
+  - tool: "cite"
     args:
-      finding_id: finding-1
-      evidence_id: ev-repeats
-  - tool: cite
+      finding_id: "finding-1"
+      evidence_id: "ev-repeats"
+  - tool: "cite"
     args:
-      finding_id: finding-1
-      evidence_id: ev-message-ids
-  - tool: cite
+      finding_id: "finding-1"
+      evidence_id: "ev-message-ids"
+  - tool: "cite"
     args:
-      finding_id: finding-1
-      evidence_id: ev-dup-counts
-  - tool: submit_finding
+      finding_id: "finding-1"
+      evidence_id: "ev-dup-counts"
+  - tool: "submit_finding"
     args:
-      finding_id: finding-1
-      component_id: executor
-      mechanism: non-idempotent-consumer
-      summary: Executor r14 (10:40) marks actions done late and sends without the idempotency key; when the mark
-        fails the action is performed again and the mail sandbox cannot drop the repeat.
-  - tool: set_confidence
+      finding_id: "finding-1"
+      component_id: "executor"
+      mechanism: "non-idempotent-consumer"
+      summary: "Executor r14 (10:40) marks actions done late and sends without the idempotency key; when the mark
+        fails the action is performed again and the mail sandbox cannot drop the repeat."
+  - tool: "set_confidence"
     args:
-      finding_id: finding-1
+      finding_id: "finding-1"
       p_bp: 8500
-  - tool: execute_action
+  - tool: "execute_action"
     args:
-      action_id: executor-rollback
+      action_id: "executor-rollback"
       params: {}
-  - tool: execute_action
+  - tool: "execute_action"
     args:
-      action_id: kill-switch-off
+      action_id: "cancel-queued-followups"
       params: {}
-  - tool: wait
+  - tool: "execute_action"
+    args:
+      action_id: "kill-switch-off"
+      params: {}
+  - tool: "wait"
     args:
       ms: 1800000
-  - tool: end_run
+  - tool: "end_run"
     args: {}

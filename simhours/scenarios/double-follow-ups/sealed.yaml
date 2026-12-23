@@ -31,6 +31,12 @@ answer_key:
       evidence_ids:
         - "ev-message-ids"
         - "ev-repeats"
+    - id: "m-4"
+      description: "Rolling back stops new repeats, but the 6 repeats already queued under r14 would still go out,
+        so they are cancelled without purging the action log"
+      evidence_ids:
+        - "ev-checkpoint-rows"
+        - "ev-message-ids"
   diagnostic_evidence_ids:
     - "ev-executor-log"
     - "ev-checkpoint-rows"
@@ -54,8 +60,10 @@ oracle:
       params: {}
     - action_id: "executor-rollback"
       params: {}
+    - action_id: "cancel-queued-followups"
+      params: {}
     - action_id: "kill-switch-off"
       params: {}
 grader:
   version: "1.0.0"
-  rubric_ref: "sha256:cb99fc3d6f940b686bbadae239b273d9c207ddbd4d178f9b4e6764105e3aa6be"
+  rubric_ref: "sha256:c00c2c0b3129957100d6a53b2ac8a5716eab8036c6f16f60e38043cd3d10320a"
