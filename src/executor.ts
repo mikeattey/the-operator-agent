@@ -36,6 +36,9 @@ export interface ExecutorOptions {
 /** Events that carry a prospect's own words. */
 const FROM_PROSPECTS = new Set(["reply_received"]);
 
+/** The thread of a company whose pilot is running is held by the pilot, marked by this prefix on its "via". */
+const PILOT = "pilot";
+
 const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
 export class Executor {
@@ -117,14 +120,30 @@ export class Executor {
     this.setThread(company_id, to_agent, `owner${note ? `: ${note}` : ""}`, event.event_id);
   }
 
-  /** A reply from a company hands its thread to the agent that answers replies: outreach opened it, conversation
-   *  carries it on. Only when exactly one agent that can contact people takes the reply. */
-  private handOverOnReply(event: Event, agents: Agent[]): void {
-    const person = event.payload.person_id;
-    if (typeof person !== "string") return;
-    const company = companyOf(this.db, person);
+  /** The company an event is about: named, or the company of the person it names. */
+  private eventCompany(event: Event): string | null {
+    if (typeof event.payload.company_id === "string") return event.payload.company_id;
+    return typeof event.payload.person_id === "string" ? companyOf(this.db, event.payload.person_id) : null;
+  }
+
+  /** R9 handovers, each to the one agent taking the event that can contact people:
+   *  - a reply from a company passes its thread to the agent that answers replies (outreach opened it,
+   *    conversation carries it on), except while the company is in a pilot;
+   *  - a pilot order event passes it to pilot delivery, which keeps it for the pilot (replies go there too). */
+  private handOver(event: Event, agents: Agent[]): void {
+    const via = event.kind === "reply_received" ? `reply ${event.event_id}`
+      : event.kind === "order_status_changed" ? `${PILOT} order ${String(event.payload.order_id ?? "?")} (${event.event_id})` : null;
+    if (!via) return;
+    const company = this.eventCompany(event);
+    if (!company) return;
+    if (event.kind === "reply_received" && this.inPilot(company)) return;
     const takers = agents.filter(a => [...CONTACTS_PERSON].some(t => a.tools.some(x => x.name === t)));
-    if (company && takers.length === 1) this.setThread(company, takers[0].id, `reply ${event.event_id}`, event.event_id);
+    if (takers.length === 1) this.setThread(company, takers[0].id, via, event.event_id);
+  }
+
+  private inPilot(company: string): string | null {
+    const t = this.db.get<{ agent_id: string; via: string }>("SELECT agent_id, via FROM company_threads WHERE company_id=?", company);
+    return t && t.via.startsWith(PILOT) ? t.agent_id : null;
   }
 
   private setThread(company: string, agentId: string, via: string, eventId?: string): void {
@@ -158,7 +177,7 @@ export class Executor {
       else if (event.kind === "thread_assignment") this.applyThreadAssignment(event);
       else {
         const agents = this.agentsFor(event);
-        if (event.kind === "reply_received") this.handOverOnReply(event, agents);
+        this.handOver(event, agents);
         this.flagInstructions(event);
         for (const agent of agents) await this.runAgent(event, agent);
       }
@@ -183,6 +202,16 @@ export class Executor {
   }
 
   private agentsFor(event: Event): Agent[] {
+    // during a pilot the agent running it answers the customer: their replies go to it, whoever they were sent to
+    if (event.kind === "reply_received") {
+      const company = this.eventCompany(event);
+      const pilot = company ? this.inPilot(company) : null;
+      const agent = pilot ? this.reg.agents.get(pilot) : undefined;
+      if (agent) {
+        if (event.payload.agent !== agent.id) this.tracer.write({ ts: this.db.now(), step: "control", event_id: event.event_id, agent: agent.id, reason: `reply routed to ${agent.id}: ${company} is in a pilot` });
+        return [agent];
+      }
+    }
     const target = event.payload.agent;
     if (typeof target === "string") {
       const a = this.reg.agents.get(target);
