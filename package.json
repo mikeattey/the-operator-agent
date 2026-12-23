@@ -4,6 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "start": "node --import tsx src/main.ts run",
+    "owner": "node --import tsx src/main.ts owner",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test 'src/**/*.test.ts'",
     "registry:check": "node --import tsx src/registry/cli.ts check",

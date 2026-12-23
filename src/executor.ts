@@ -104,6 +104,8 @@ export class Executor {
     this.tracer.write({ ts: this.db.now(), step: "control", event_id: event.event_id, trigger: event.kind, reason: `${rule}: flagged to the owner (${signals.join("; ")})` });
   }
 
+  knowsAgent(id: string): boolean { return this.reg.agents.has(id); }
+
   /** The owner gives the thread with a company to another agent (R9). Arrives as an event like a decision. */
   assignThread(companyId: string, agentId: string, note = ""): string | null {
     return this.ingest("thread_assignment", { company_id: companyId, to_agent: agentId, note }, `assign:${companyId}:${agentId}:${this.db.now()}`);

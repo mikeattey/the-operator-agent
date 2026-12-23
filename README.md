@@ -12,6 +12,16 @@ Work in progress. Full README, OFFER.md, RULES.md, ARCHITECTURE.md and the rest 
     npm run check            # type check + tests + registry check
     npm run registry:check   # load every registry entry and print the effective policy tiers
 
+    npm start                # run the loop (Ctrl-C stops after the current event)
+    npm start -- --once      # process what is queued, then exit
+    npm run owner -- help    # the owner's side, from another terminal: pending, approve, reject,
+                             # honour, notices, kill on|off, assign, ingest, status
+
+Both sides share `data/operator.db` (git-ignored); traces go to `data/traces/`. Owner commands only queue
+events or flip the kill switch: the loop is the one place effects happen. Settings come from the environment:
+`OPERATOR_DB`, `OPERATOR_TRACES` (`off` to disable), `OPERATOR_ROOT`, `OPERATOR_MODEL` (only `dry-run` so far:
+agents get their context and propose nothing).
+
 ## Branches
 
 - `main` is stable: every commit on it passes `npm run check`.
