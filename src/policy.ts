@@ -8,8 +8,32 @@ import { stricter } from "./registry/tools.js";
 
 export interface Decision {
   tier: Tier; rule: string | null; reason: string;
-  /** Set when a quote names a price the product entry no longer has: the executor then asks for a new draft. */
-  code?: "price_changed";
+  /** price_changed: a quote names a price the product entry no longer has; the executor asks for a new draft.
+   *  quote_held: the person already holds a sent quote at an old price; the owner decides, with both prices shown. */
+  code?: "price_changed" | "quote_held";
+}
+
+export interface HeldQuote { amount: number; sent_at: string; action_key: string }
+
+/** The quote a person was last sent for a product, when its price is no longer in the product entry and the owner
+ *  has not chosen to honour it. The person may be about to accept it, so moving them to the new price is the
+ *  owner's decision, not the agent's. */
+export function heldQuote(reg: Registry, db: Db, person: string, productId: string): HeldQuote | null {
+  const product = reg.products.get(productId);
+  if (!product) return null;
+  const last = db.get<{ action_key: string; args: string; updated_at: string }>(
+    "SELECT action_key, args, updated_at FROM actions WHERE tool='quote_price' AND state='done' AND json_extract(args,'$.person_id')=? AND json_extract(args,'$.product_id')=? ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+    person, productId);
+  if (!last) return null;
+  const amount = Number(JSON.parse(last.args).amount);
+  if (amount === product.offer.price.amount || amount === product.offer.pilot.price.amount) return null;
+  if (honoured(db, person, productId) === amount) return null;
+  return { amount, sent_at: last.updated_at, action_key: last.action_key };
+}
+
+/** The old price the owner chose to honour for this person, if any. */
+export function honoured(db: Db, person: string, productId: string): number | null {
+  return db.get<{ amount: number }>("SELECT amount FROM price_holds WHERE person_id=? AND product_id=?", person, productId)?.amount ?? null;
 }
 
 /** Tools whose effect reaches a person. */
@@ -88,10 +112,17 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
       const unit = product.offer.price.amount, pilot = product.offer.pilot.price.amount;
       const listed = `${product.id} v${product.version} (unit ${unit}, pilot ${pilot})`;
       const amount = Number(args.amount);
-      const stale = [amount, ...pricesIn(messageText(args))].filter(x => x !== unit && x !== pilot);
+      const kept = person ? honoured(db, person, product.id) : null; // an old price the owner chose to honour for this person
+      const stale = [amount, ...pricesIn(messageText(args))].filter(x => x !== unit && x !== pilot && x !== kept);
       if (stale.length) {
         tighten("never", priceRule, `price ${[...new Set(stale)].join(", ")} is not in ${listed}`);
         if (d.rule === priceRule) d.code = "price_changed";
+      }
+      const held = person ? heldQuote(reg, db, person, product.id) : null;
+      if (held && held.amount !== amount) {
+        tighten("await_owner", priceRule, `${person} already holds a quote at ${held.amount} sent ${held.sent_at}, before the price changed; ` +
+          `${listed} now. Approve to move ${person} to the new price, reject to send nothing, or answer honour to keep ${held.amount} for ${person}`);
+        if (d.rule === priceRule && d.tier === "await_owner") d.code = "quote_held";
       }
     }
   }

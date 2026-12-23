@@ -7,7 +7,7 @@ import type { Db } from "./db.js";
 import { buildContext, type Event, type Provider } from "./context.js";
 import type { Model, ModelResult, ProposedAction } from "./model.js";
 import { Memory } from "./memory.js";
-import { decide } from "./policy.js";
+import { decide, heldQuote } from "./policy.js";
 import type { Registry } from "./registry/load.js";
 import type { Agent } from "./registry/schemas.js";
 import { TOOLS, type ToolImpl } from "./tools.js";
@@ -75,8 +75,9 @@ export class Executor {
     return id;
   }
 
-  /** The owner's decision on an approval arrives as an event like any other. */
-  ownerDecision(approvalId: string, decision: "approved" | "rejected", note = ""): string | null {
+  /** The owner's decision on an approval arrives as an event like any other. "honour" answers a quote put to the
+   *  owner because the person already holds one at an old price: that old price is kept for that person. */
+  ownerDecision(approvalId: string, decision: "approved" | "rejected" | "honour", note = ""): string | null {
     return this.ingest("owner_decision", { approval_id: approvalId, decision, note }, `decision:${approvalId}:${decision}`);
   }
 
@@ -197,7 +198,9 @@ export class Executor {
       const approvalId = `ap-${hash(key)}`;
       this.db.tx(() => {
         insert("awaiting_owner");
-        this.db.run("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?)", approvalId, key, runId, "pending", impl?.summary?.(pa.args) ?? `${pa.tool} ${JSON.stringify(pa.args)}`, null, now, null);
+        const summary = impl?.summary?.(pa.args) ?? `${pa.tool} ${JSON.stringify(pa.args)}`;
+        // a held quote is the owner's call: the request shows both prices and when the old one was sent
+        this.db.run("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?)", approvalId, key, runId, "pending", d.code === "quote_held" ? `${summary}\n${d.reason}` : summary, null, now, null);
       });
       trace("awaiting_owner");
       return "wait";
@@ -243,6 +246,7 @@ export class Executor {
       return;
     }
 
+    if (decision === "honour") { await this.honourHeldQuote(event, ap, action, note); return; }
     const approved = decision === "approved";
     // Facts may have changed while the action waited (an opt-out, a price change): check again, minus the approval tier.
     const recheck = approved ? decide(this.reg, this.db, action.agent_id, action.tool, JSON.parse(action.args)) : null;
@@ -259,16 +263,47 @@ export class Executor {
     await this.resumeRun(ap.run_id);
   }
 
+  /** The owner keeps the old price for a person who already holds a quote at it. The new quote is not sent (the
+   *  person has the old one), the old price is recorded as honoured for that person, and the agent is told so it
+   *  can carry on at that price. Valid only while the person still holds such a quote. */
+  private async honourHeldQuote(event: Event, ap: { approval_id: string; action_key: string; run_id: string }, action: ActionRow, note?: string): Promise<void> {
+    const base = { ts: this.db.now(), step: "decision" as const, event_id: event.event_id, trigger: event.kind, run_id: ap.run_id, agent: action.agent_id };
+    const args = JSON.parse(action.args) as Record<string, unknown>;
+    const person = String(args.person_id ?? ""), product = String(args.product_id ?? "");
+    const held = action.tool === "quote_price" ? heldQuote(this.reg, this.db, person, product) : null;
+    if (!held) {
+      this.tracer.write({ ...base, reason: `honour on ${ap.approval_id} ignored: ${person || "no person"} holds no quote at an old price; approve or reject instead` });
+      return; // the approval stays pending
+    }
+    const now = this.db.now();
+    this.db.tx(() => {
+      this.db.run("INSERT OR REPLACE INTO price_holds VALUES (?,?,?,?,?)", person, product, held.amount, ap.approval_id, now);
+      this.db.run("UPDATE approvals SET state='honoured', note=?, decided_at=? WHERE approval_id=?", note ?? null, now, ap.approval_id);
+      this.db.run("UPDATE actions SET state='rejected', reason=reason || ?, updated_at=? WHERE action_key=?",
+        ` | owner honours the quote at ${held.amount} that ${person} already holds; not sent`, now, ap.action_key);
+    });
+    this.memory.write({ scope: "prospect", subject: `person:${person}`, kind: "commitment", key: `price:${product}`,
+      value: `owner honours the quote at ${held.amount} sent ${held.sent_at} for ${product}, although the list price has changed`, source: ap.approval_id, written_by: "owner" });
+    this.tracer.write({ ...base, action: { tool: action.tool, key: ap.action_key, tier: action.tier, state: "rejected", rule: null }, reason: `owner honours ${held.amount} for ${person}` });
+    this.ingest("price_honoured", {
+      agent: action.agent_id, person_id: person, company_id: args.company_id, product_id: product, to: args.to, amount: held.amount,
+      text: `The owner honours the quote at ${held.amount} that ${person} already holds. Your new quote was not sent. Carry on at ${held.amount} for this person.`,
+    }, `honour:${ap.approval_id}`);
+    await this.resumeRun(ap.run_id);
+  }
+
   /** A quote the owner approved names a price the product entry no longer has. It was not sent; the agent that
    *  wrote it is asked for a new draft from the current entry, which goes back to the owner like any quote. */
   private requestRequote(action: ActionRow, reason: string): void {
     const args = JSON.parse(action.args) as Record<string, unknown>;
     const product = typeof args.product_id === "string" ? this.reg.products.get(args.product_id) : undefined;
     const current = product ? { unit: product.offer.price.amount, pilot: product.offer.pilot.price.amount, currency: product.offer.price.currency, product_version: product.version } : null;
+    const held = product && typeof args.person_id === "string" ? heldQuote(this.reg, this.db, args.person_id, product.id) : null;
     this.ingest("requote_due", {
       agent: action.agent_id, person_id: args.person_id, company_id: args.company_id, product_id: args.product_id, to: args.to,
-      refused_action: action.action_key, refused_amount: args.amount, current,
-      text: `Your approved quote was not sent: ${reason}. Write a new quote from the current product entry.`,
+      refused_action: action.action_key, refused_amount: args.amount, current, held_quote: held,
+      text: `Your approved quote was not sent: ${reason}. Write a new quote from the current product entry.` +
+        (held ? ` The person already holds a quote at ${held.amount}; your draft goes to the owner, who decides between the two prices.` : ""),
     }, `requote:${action.action_key}`);
   }
 

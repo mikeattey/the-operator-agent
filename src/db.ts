@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS sandbox_mail (
   message_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
   direction TEXT NOT NULL, person_id TEXT NOT NULL, to_addr TEXT NOT NULL, subject TEXT, body TEXT NOT NULL,
   sent_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS price_holds (       -- the owner chose to honour a quote a person already holds after the price changed
+  person_id TEXT NOT NULL, product_id TEXT NOT NULL, amount REAL NOT NULL, approval_id TEXT NOT NULL, decided_at TEXT NOT NULL,
+  PRIMARY KEY (person_id, product_id));
 CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
 `;
 
