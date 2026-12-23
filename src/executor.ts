@@ -31,6 +31,8 @@ export interface ExecutorOptions {
   tools?: Record<string, ToolImpl>;
   /** Fault injection for tests and the sales-week chaos runs. */
   faults?: { crashAfterEffect?: string; crashAfterModel?: boolean };
+  /** How many lanes (companies) run at once. Default 1: one event at a time, in queue order. */
+  concurrency?: number;
 }
 
 /** Events that carry a prospect's own words. */
@@ -46,6 +48,7 @@ export class Executor {
   private providers: Partial<Record<string, Provider>>; private tools: Record<string, ToolImpl>;
   readonly memory: Memory;
   faults: NonNullable<ExecutorOptions["faults"]>;
+  concurrency: number;
 
   constructor(o: ExecutorOptions) {
     this.db = o.db; const r = o.reg; this.source = typeof r === "function" ? r : () => r; this.model = o.model; this.tracer = o.tracer;
@@ -58,7 +61,7 @@ export class Executor {
         : "(no prospect named in this event)",
       ...(o.providers ?? {}),
     };
-    this.tools = o.tools ?? TOOLS; this.faults = o.faults ?? {};
+    this.tools = o.tools ?? TOOLS; this.faults = o.faults ?? {}; this.concurrency = Math.max(1, o.concurrency ?? 1);
   }
 
   /** The registry as it is now. Every policy check reads through here, so a price the owner just changed is the
@@ -161,17 +164,44 @@ export class Executor {
     return r.changes;
   }
 
+  /** The lane an event runs in: its company, so one company's events run in order while different companies
+   *  run side by side. An owner decision runs in the lane of the action it decides. No company: the general lane. */
+  laneOf(kind: string, payload: Record<string, unknown>): string {
+    let p = payload;
+    if (kind === "owner_decision" && typeof payload.approval_id === "string") {
+      const a = this.db.get<{ args: string }>("SELECT a.args FROM approvals p JOIN actions a USING (action_key) WHERE p.approval_id=?", payload.approval_id);
+      if (a) p = JSON.parse(a.args);
+    }
+    if (typeof p.company_id === "string") return `company:${p.company_id}`;
+    const company = typeof p.person_id === "string" ? companyOf(this.db, p.person_id) : null;
+    return company ? `company:${company}` : "general";
+  }
+
+  /** Claim the oldest queued event whose lane is free: not busy, and with no older event still queued in it. */
+  private claim(busy: ReadonlySet<string>): { event: Event; lane: string } | undefined {
+    return this.db.tx(() => {
+      const rows = this.db.all<{ event_id: string; kind: string; payload: string }>("SELECT event_id, kind, payload FROM events WHERE state='queued' ORDER BY received_at, rowid LIMIT 500");
+      const blocked = new Set(busy);
+      for (const row of rows) {
+        const payload = JSON.parse(row.payload) as Record<string, unknown>;
+        const lane = this.laneOf(row.kind, payload);
+        if (blocked.has(lane)) continue; // an older event of this lane is running or still waiting
+        this.db.run("UPDATE events SET state='running', attempts=attempts+1, updated_at=? WHERE event_id=?", this.db.now(), row.event_id);
+        return { event: { event_id: row.event_id, kind: row.kind, payload }, lane };
+      }
+      return undefined;
+    });
+  }
+
   /** Process one queued event. Returns false when there is nothing to do or the kill switch is on. */
   async processNext(): Promise<boolean> {
     if (this.db.isKilled()) return false;
-    const ev = this.db.tx(() => {
-      const row = this.db.get<{ event_id: string; kind: string; payload: string }>("SELECT event_id, kind, payload FROM events WHERE state='queued' ORDER BY received_at, rowid LIMIT 1");
-      if (!row) return undefined;
-      this.db.run("UPDATE events SET state='running', attempts=attempts+1, updated_at=? WHERE event_id=?", this.db.now(), row.event_id);
-      return row;
-    });
-    if (!ev) return false;
-    const event: Event = { event_id: ev.event_id, kind: ev.kind, payload: JSON.parse(ev.payload) };
+    const c = this.claim(new Set());
+    return c ? this.process(c.event) : false;
+  }
+
+  /** Run one claimed event to the end. False when the kill switch stopped it (it goes back on the queue). */
+  private async process(event: Event): Promise<boolean> {
     try {
       if (event.kind === "owner_decision") await this.applyDecision(event);
       else if (event.kind === "thread_assignment") this.applyThreadAssignment(event);
@@ -195,9 +225,31 @@ export class Executor {
     return true;
   }
 
-  async runAll(max = 1000): Promise<number> {
-    let n = 0;
-    while (n < max && (await this.processNext())) n++;
+  /** Process queued events until none is left (or max), up to `concurrency` at a time, one per lane. While a
+   *  model call is awaited, other lanes go on. Database steps are synchronous, so they never interleave inside a
+   *  transaction. With concurrency 1 this is one event at a time, in queue order. */
+  async runAll(max = 1000, stop: () => boolean = () => false): Promise<number> {
+    if (this.concurrency <= 1) {
+      let n = 0;
+      while (n < max && !stop() && (await this.processNext())) n++;
+      return n;
+    }
+    const running = new Map<string, Promise<void>>();
+    let n = 0, stopped = false, failure: unknown;
+    while (!stopped && failure === undefined) {
+      const c = n < max && running.size < this.concurrency && !stop() && !this.db.isKilled() ? this.claim(new Set(running.keys())) : undefined;
+      if (c) {
+        n++;
+        running.set(c.lane, this.process(c.event)
+          .then(ok => { if (!ok) stopped = true; }, e => { failure ??= e; })
+          .finally(() => running.delete(c.lane)));
+        continue;
+      }
+      if (!running.size) break;
+      await Promise.race(running.values());
+    }
+    await Promise.all(running.values());
+    if (failure !== undefined) throw failure;
     return n;
   }
 

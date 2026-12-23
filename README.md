@@ -19,7 +19,8 @@ Work in progress. Full README, OFFER.md, RULES.md, ARCHITECTURE.md and the rest 
 
 Both sides share `data/operator.db` (git-ignored); traces go to `data/traces/`. Owner commands only queue
 events or flip the kill switch: the loop is the one place effects happen. Settings come from the environment:
-`OPERATOR_DB`, `OPERATOR_TRACES` (`off` to disable), `OPERATOR_ROOT`, `OPERATOR_MODEL` (only `dry-run` so far:
+`OPERATOR_DB`, `OPERATOR_TRACES` (`off` to disable), `OPERATOR_ROOT`, `OPERATOR_CONCURRENCY` (companies handled at
+once, default 4; one company's events always run in order), `OPERATOR_MODEL` (only `dry-run` so far:
 agents get their context and propose nothing).
 
 ## Branches
