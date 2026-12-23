@@ -49,6 +49,10 @@ CREATE TABLE IF NOT EXISTS model_spend (       -- R12: what each model call cost
 CREATE INDEX IF NOT EXISTS model_spend_day ON model_spend (day, agent_id);
 CREATE TABLE IF NOT EXISTS deferred (          -- R12: events waiting for a cap to have room (events.state = 'deferred')
   event_id TEXT PRIMARY KEY, scope TEXT NOT NULL, since TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS calls (              -- R14: one booking per open slot
+  slot TEXT PRIMARY KEY, person_id TEXT NOT NULL, company_id TEXT, booked_by TEXT NOT NULL, action_key TEXT NOT NULL, booked_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pipeline (           -- where each prospect stands
+  person_id TEXT PRIMARY KEY, company_id TEXT, stage TEXT NOT NULL, reason TEXT, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
 `;
 

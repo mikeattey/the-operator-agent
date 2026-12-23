@@ -45,6 +45,8 @@ export const OwnerSchema = z.object({
     note: z.string().optional(),
   })),
   stand_in: Id.nullable().describe("owner id who decides when this owner is away; null = work waits"),
+  open_slots: z.array(z.string().datetime()).default([]).describe("R14: start times (UTC, ISO 8601) the owner can take a call; agents book only these"),
+  call_minutes: z.number().int().positive().default(30),
   voice: z.object({
     tone: z.string().min(1),
     sign_off: z.string().min(1),

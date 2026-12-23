@@ -5,7 +5,13 @@ import type { Db } from "./db.js";
 import type { Memory, Kind, Scope } from "./memory.js";
 import type { Registry } from "./registry/load.js";
 
-export interface ToolCtx { db: Db; reg: Registry; memory: Memory; runId: string; agentId: string }
+export interface ToolCtx {
+  db: Db; reg: Registry; memory: Memory; runId: string; agentId: string;
+  /** Put an event on the queue (the executor's ingest: dedupe on the key). */
+  ingest(kind: string, payload: Record<string, unknown>, dedupeKey: string): string | null;
+  /** Move a company's thread (R9), traced. "owner" means the owner holds it and no agent may write. */
+  setThread(company: string, holder: string, via: string): void;
+}
 export interface ToolImpl {
   /** The idempotency key of this effect. */
   key(args: Record<string, unknown>, ctx: ToolCtx): string;
@@ -48,7 +54,93 @@ export function addProspect(db: Db, person: string, company: string, by: string)
   return { added: r.changes > 0, company_id: row.company_id };
 }
 
+/** Pipeline stages, in the usual order. */
+export const STAGES = ["new", "contacted", "replied", "qualified", "call_booked", "pilot_proposed", "pilot_signed", "lost"] as const;
+
+function setStage(c: ToolCtx, person: string, stage: string, reason: string): void {
+  const company = c.db.get<{ company_id: string }>("SELECT company_id FROM prospects WHERE person_id=?", person)?.company_id;
+  if (!company) throw new Error(`${person} is not a known prospect`);
+  c.db.run("INSERT INTO pipeline VALUES (?,?,?,?,?,?) ON CONFLICT(person_id) DO UPDATE SET stage=excluded.stage, reason=excluded.reason, updated_by=excluded.updated_by, updated_at=excluded.updated_at",
+    person, company, stage, reason, c.agentId, c.db.now());
+}
+
 export const TOOLS: Record<string, ToolImpl> = {
+  read_memory: {
+    // not offered to the model: its context already carries the memory it may read (prospect file, recipes)
+    key: (a, c) => `read:${c.runId}:${str(a.scope, "scope")}:${str(a.subject, "subject")}`,
+    execute: (a, _k, c) => {
+      const agent = c.reg.agents.get(c.agentId);
+      if (!agent) throw new Error(`unknown agent ${c.agentId}`);
+      return { entries: c.memory.for(agent).current(str(a.scope, "scope") as Scope, str(a.subject, "subject")).map(e => ({ kind: e.kind, key: e.key, value: e.value })) };
+    },
+  },
+  request_owner_approval: {
+    params: obj({ question: S("what you need the owner to decide, with the facts they need"), person_id: S("the person it concerns, if any") }, ["question"]),
+    key: (a, c) => `ask:${c.runId}:${short(str(a.question, "question"))}`,
+    // the question goes into the owner's approval queue; the answer comes back to this agent as an owner_answer event
+    execute: (a, key, c) => {
+      const approvalId = `ap-${short(key)}`;
+      c.db.run("INSERT OR IGNORE INTO approvals VALUES (?,?,?,?,?,?,?,?)", approvalId, key, c.runId, "pending",
+        `Question from ${c.agentId}: ${str(a.question, "question")}`, null, c.db.now(), null);
+      return { approval_id: approvalId };
+    },
+  },
+  delegate: {
+    params: obj({ agent: S("the specialist: research, outreach, conversation or pilot-delivery"), task: S("what to do, with what you know"), person_id: S("the person it concerns, if any"), company_id: S("the company it concerns, if any") }, ["agent", "task"]),
+    key: (a, c) => `delegate:${c.runId}:${short(`${str(a.agent, "agent")}|${str(a.task, "task")}|${a.person_id ?? ""}|${a.company_id ?? ""}`)}`,
+    execute: (a, key, c) => {
+      const to = str(a.agent, "agent");
+      const target = c.reg.agents.get(to);
+      if (!target) throw new Error(`no agent ${to}`);
+      if (to === c.agentId) throw new Error("an agent cannot delegate to itself");
+      const event = c.ingest("delegated", { agent: to, text: str(a.task, "task"), person_id: a.person_id, company_id: a.company_id, from: c.agentId }, `delegated:${key}`);
+      return { event_id: event };
+    },
+    summary: a => `Delegate to ${a.agent}: ${a.task}`,
+  },
+  report_to_owner: {
+    params: obj({ subject: S("one line"), body: S("the report: numbers first, then what you need from the owner, if anything") }, ["subject", "body"]),
+    key: (a, c) => `report:${c.runId}:${short(`${str(a.subject, "subject")}|${str(a.body, "body")}`)}`,
+    execute: (a, key, c) => {
+      c.db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", key, `Report from ${c.agentId}: ${str(a.subject, "subject")}\n${str(a.body, "body")}`, c.db.now());
+      return { reported: true };
+    },
+  },
+  hand_to_owner: {
+    params: obj({ person_id: PERSON, reason: S("why the owner should take over") }, ["person_id", "reason"]),
+    key: (a, c) => `handoff:${str(a.person_id, "person_id")}:${c.runId}`,
+    // the owner takes the company's thread: no agent may write to them until the owner assigns it back
+    execute: (a, _k, c) => {
+      const person = str(a.person_id, "person_id");
+      const company = c.db.get<{ company_id: string }>("SELECT company_id FROM prospects WHERE person_id=?", person)?.company_id;
+      if (!company) throw new Error(`${person} is not a known prospect`);
+      c.setThread(company, "owner", `handed to the owner by ${c.agentId}: ${str(a.reason, "reason")}`);
+      return { company_id: company };
+    },
+  },
+  book_call: {
+    params: obj({ person_id: PERSON, to: TO, slot: S("one of the owner's open slots, exactly as listed (UTC, ISO 8601)"), subject: S("subject line"), body: S("the invitation: time, length, what the call is for") }, ["person_id", "to", "slot", "subject", "body"]),
+    key: a => `call:${str(a.person_id, "person_id")}:${str(a.slot, "slot")}`,
+    execute: (a, key, c) => {
+      const person = str(a.person_id, "person_id"), slot = new Date(str(a.slot, "slot")).toISOString();
+      const company = c.db.get<{ company_id: string }>("SELECT company_id FROM prospects WHERE person_id=?", person)?.company_id ?? null;
+      c.db.run("INSERT INTO calls VALUES (?,?,?,?,?,?)", slot, person, company, c.agentId, key, c.db.now()); // the slot is the key: never booked twice
+      const sent = sandboxSend(c.db, { key, person_id: person, to: str(a.to, "to"), subject: a.subject as string | undefined, body: str(a.body, "body") });
+      setStage(c, person, "call_booked", `call at ${slot}`);
+      return { slot, ...sent };
+    },
+    summary: a => `Book a call with ${a.to} at ${a.slot}`,
+  },
+  update_pipeline_stage: {
+    params: obj({ person_id: PERSON, stage: { type: "string", enum: [...STAGES] }, reason: S("what happened") }, ["person_id", "stage", "reason"]),
+    key: (a, c) => `stage:${str(a.person_id, "person_id")}:${str(a.stage, "stage")}:${c.runId}`,
+    execute: (a, _k, c) => {
+      const stage = str(a.stage, "stage");
+      if (!(STAGES as readonly string[]).includes(stage)) throw new Error(`unknown stage ${stage}`);
+      setStage(c, str(a.person_id, "person_id"), stage, str(a.reason, "reason"));
+      return { stage };
+    },
+  },
   add_prospect: {
     params: obj({ person_id: PERSON, company_id: S("the company they work at"), source: S("where you found them, e.g. a market directory id") }, ["person_id", "company_id", "source"]),
     key: a => `prospect:${str(a.person_id, "person_id")}`,

@@ -286,6 +286,14 @@ export class Executor {
     // during a pilot the agent running it answers the customer: their replies go to it, whoever they were sent to
     if (event.kind === "reply_received") {
       const company = this.eventCompany(event);
+      if (company && this.db.get("SELECT 1 FROM company_threads WHERE company_id=? AND agent_id='owner'", company)) {
+        const ref = `owner-thread:${event.event_id}`;
+        if (!this.db.get("SELECT 1 FROM owner_notices WHERE action_key=?", ref))
+          this.db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", ref,
+            `A reply from ${String(event.payload.person_id)} (${company}) is yours: the thread was handed to you. "${String(event.payload.text ?? "").replace(/\s+/g, " ").slice(0, 200)}"`, this.db.now());
+        this.tracer.write({ ts: this.db.now(), step: "control", event_id: event.event_id, reason: `reply from ${company} goes to the owner, who holds the thread` });
+        return [];
+      }
       const pilot = company ? this.inPilot(company) : null;
       const agent = pilot ? this.reg.agents.get(pilot) : undefined;
       if (agent) {
@@ -347,7 +355,7 @@ export class Executor {
   private async handleProposed(runId: string, agent: Agent, pa: ProposedAction, index: number, base: Record<string, unknown>): Promise<"continue" | "wait"> {
     const impl = this.tools[pa.tool];
     let key: string;
-    try { key = impl ? impl.key(pa.args, { db: this.db, reg: this.reg, memory: this.memory, runId, agentId: agent.id }) : `${runId}:${index}:${pa.tool}`; }
+    try { key = impl ? impl.key(pa.args, this.toolCtx(runId, agent.id)) : `${runId}:${index}:${pa.tool}`; }
     catch (e) { key = `${runId}:${index}:${pa.tool}:bad-args`; pa = { ...pa, reason: `${pa.reason} [${(e as Error).message}]` }; }
 
     const existing = this.db.get<ActionRow>("SELECT * FROM actions WHERE action_key=?", key);
@@ -400,6 +408,12 @@ export class Executor {
     return "continue";
   }
 
+  private toolCtx(runId: string, agentId: string) {
+    return { db: this.db, reg: this.reg, memory: this.memory, runId, agentId,
+      ingest: (kind: string, payload: Record<string, unknown>, key: string) => this.ingest(kind, payload, key),
+      setThread: (company: string, holder: string, via: string) => this.setThread(company, holder, via) };
+  }
+
   /** Perform an approved action exactly once: mark it executing (committed) before the effect, done after. */
   private perform(key: string): void {
     if (this.db.isKilled()) throw new KilledError();
@@ -409,7 +423,7 @@ export class Executor {
     this.db.run("UPDATE actions SET state='executing', updated_at=? WHERE action_key=?", this.db.now(), key);
     let result: unknown;
     try {
-      result = impl.execute(JSON.parse(a.args), key, { db: this.db, reg: this.reg, memory: this.memory, runId: a.run_id, agentId: a.agent_id });
+      result = impl.execute(JSON.parse(a.args), key, this.toolCtx(a.run_id, a.agent_id));
     } catch (e) {
       this.db.run("UPDATE actions SET state='failed', result=?, updated_at=? WHERE action_key=?", JSON.stringify({ error: (e as Error).message }), this.db.now(), key);
       this.tracer.write({ ts: this.db.now(), step: "action", run_id: a.run_id, agent: a.agent_id, action: { tool: a.tool, key, tier: a.tier, state: "failed", rule: null }, reason: (e as Error).message });
@@ -426,6 +440,7 @@ export class Executor {
     if (!ap) throw new Error(`unknown approval ${approval_id}`);
     const base = { ts: this.db.now(), step: "decision" as const, event_id: event.event_id, trigger: event.kind, run_id: ap.run_id };
     const action = this.db.get<ActionRow>("SELECT * FROM actions WHERE action_key=?", ap.action_key)!;
+    if (action.tool === "request_owner_approval") { this.answerQuestion(event, ap, action, decision, note); return; }
     if (ap.state !== "pending") {
       this.tracer.write({ ...base, reason: `approval ${approval_id} already ${ap.state}; ${decision} ignored` });
       // a decision applied before a crash but whose effect never finished: finish it, then resume the run
@@ -478,6 +493,20 @@ export class Executor {
       text: `The owner honours the quote at ${held.amount} that ${person} already holds. Your new quote was not sent. Carry on at ${held.amount} for this person.`,
     }, `honour:${ap.approval_id}`);
     await this.resumeRun(ap.run_id);
+  }
+
+  /** The owner answers a question an agent put in the queue (request_owner_approval): the answer goes back to the
+   *  agent that asked, as an owner_answer event. Nothing else is performed; a second answer is ignored. */
+  private answerQuestion(event: Event, ap: { approval_id: string; state: string }, action: ActionRow, decision: string, note?: string): void {
+    if (ap.state !== "pending") {
+      this.tracer.write({ ts: this.db.now(), step: "decision", event_id: event.event_id, reason: `question ${ap.approval_id} already answered; ${decision} ignored` });
+      return;
+    }
+    const args = JSON.parse(action.args) as Record<string, unknown>;
+    this.db.run("UPDATE approvals SET state=?, note=?, decided_at=? WHERE approval_id=?", decision === "approved" ? "approved" : "rejected", note ?? null, this.db.now(), ap.approval_id);
+    this.ingest("owner_answer", { agent: action.agent_id, question: args.question, person_id: args.person_id, answer: decision === "approved" ? "yes" : "no",
+      text: `The owner answered ${decision === "approved" ? "yes" : "no"} to: ${String(args.question)}${note ? `. Note: ${note}` : ""}` }, `answer:${ap.approval_id}`);
+    this.tracer.write({ ts: this.db.now(), step: "decision", event_id: event.event_id, agent: action.agent_id, reason: `owner answered ${decision} to ${ap.approval_id}` });
   }
 
   /** A quote the owner approved names a price the product entry no longer has. It was not sent; the agent that
