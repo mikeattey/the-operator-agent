@@ -24,7 +24,7 @@ answer_key:
         drop the repeat"
       evidence_ids:
         - "ev-checkpoint-rows"
-        - "ev-executor-log"
+        - "ev-message-ids"
     - id: "m-3"
       description: "Each copy is a separate accepted send with its own message id, so the repeats come from the
         operator, not from the sandbox receipt delay"
