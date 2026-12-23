@@ -11,6 +11,7 @@ import { ScriptedModel, type ProposedAction } from "./model.js";
 import { pricesIn } from "./policy.js";
 import { registrySource } from "./registry/load.js";
 import { Tracer } from "./trace.js";
+import { addProspect } from "./tools.js";
 import type { Agent } from "./registry/schemas.js";
 import type { BuiltContext, Provider } from "./context.js";
 
@@ -37,6 +38,10 @@ const setUnitPrice = (root: string, from: number, to: number) =>
   edit(root, PRODUCT, `price: { amount: ${from}, currency: USD }`, `price: { amount: ${to}, currency: USD }`);
 
 const providers: Partial<Record<string, Provider>> = { inbound_message: ({ event }) => String(event.payload.text ?? "") };
+/** Research has added these people, each at their own company, so R9 can name the thread an action belongs to. */
+const seedProspects = (db: Db) => {
+  for (const [person, company] of [["p1", "acme"], ["p2", "bolt"], ["p9", "corva"], ["ines", "fenwick"], ["ben", "gantry"]]) addProspect(db, person, company, "research");
+};
 type Script = (agent: Agent, ctx: BuiltContext, n: number) => ProposedAction[];
 function setup(script: Script, root = ownerCopy()) {
   const db = new Db(join(mkdtempSync(join(tmpdir(), "exec-")), "state.db"));
@@ -45,6 +50,7 @@ function setup(script: Script, root = ownerCopy()) {
   const model = new ScriptedModel((a, c) => script(a, c, n++));
   const tracer = new Tracer(null);
   const ex = new Executor({ db, reg: registrySource(root), model, tracer, providers });
+  seedProspects(db);
   return { root, db, ex, model, tracer };
 }
 const quote = (amount: number, body = `The pilot is USD 1,200; after that it is $${amount} per accepted change.`): ProposedAction => ({

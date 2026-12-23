@@ -34,7 +34,23 @@ const sendKey = (a: Record<string, unknown>) =>
   // one message per person per thread step (first, followup-1, reply to message X)
   `send:${str(a.person_id, "person_id")}:${typeof a.in_reply_to === "string" ? `re:${a.in_reply_to}` : str(a.step, "step")}`;
 
+/** Record who works where. The first record stands: a person is not moved to another company by a later claim. */
+export function addProspect(db: Db, person: string, company: string, by: string): { added: boolean; company_id: string } {
+  const r = db.run("INSERT OR IGNORE INTO prospects VALUES (?,?,?,?)", person, company, by, db.now());
+  const row = db.get<{ company_id: string }>("SELECT company_id FROM prospects WHERE person_id=?", person)!;
+  return { added: r.changes > 0, company_id: row.company_id };
+}
+
 export const TOOLS: Record<string, ToolImpl> = {
+  add_prospect: {
+    key: a => `prospect:${str(a.person_id, "person_id")}`,
+    execute: (a, _k, c) => {
+      const person = str(a.person_id, "person_id"), company = str(a.company_id, "company_id");
+      const r = addProspect(c.db, person, company, c.agentId);
+      if (r.added) c.memory.write({ scope: "prospect", subject: `person:${person}`, kind: "fact", key: "company", value: company, source: String(a.source ?? c.runId), written_by: c.agentId });
+      return r;
+    },
+  },
   draft_message: {
     key: (a, c) => `draft:${c.runId}:${short(JSON.stringify(a))}`,
     execute: a => ({ draft: a.body }),

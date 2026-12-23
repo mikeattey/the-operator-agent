@@ -8,6 +8,7 @@ import { CrashError, Executor } from "./executor.js";
 import { ScriptedModel, type ProposedAction } from "./model.js";
 import { loadRegistry } from "./registry/load.js";
 import { Tracer } from "./trace.js";
+import { addProspect } from "./tools.js";
 import type { Agent } from "./registry/schemas.js";
 import type { BuiltContext, Provider } from "./context.js";
 
@@ -18,6 +19,10 @@ const providers: Partial<Record<string, Provider>> = {
   offer: () => "offer summary",
 };
 
+/** Research has added these people, each at their own company, so R9 can name the thread an action belongs to. */
+const seedProspects = (db: Db) => {
+  for (const [person, company] of [["p1", "acme"], ["p2", "bolt"], ["p9", "corva"], ["ines", "fenwick"], ["ben", "gantry"]]) addProspect(db, person, company, "research");
+};
 type Script = (agent: Agent, ctx: BuiltContext, n: number) => ProposedAction[];
 function setup(script: Script, dbPath?: string) {
   const dir = mkdtempSync(join(tmpdir(), "exec-"));
@@ -30,6 +35,7 @@ function setup(script: Script, dbPath?: string) {
   const model = new ScriptedModel((a, c) => script(a, c, n++));
   const tracer = new Tracer(null);
   const ex = new Executor({ db, reg, model, tracer, providers });
+  seedProspects(db);
   return { db, ex, model, tracer, path, tick };
 }
 const send = (person: string, step = "first", extra: Record<string, unknown> = {}): ProposedAction => ({

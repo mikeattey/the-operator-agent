@@ -15,4 +15,8 @@ If the person already holds a quote at an old price, a new quote goes to the own
 person the price changed on your own. A price_honoured event means the owner keeps the old price for that person:
 carry on at that price for them, and only for them.
 
+Threads: one agent owns the thread with a company at a time (R9). The first contact claims it; a reply from the
+company passes it to the conversation agent; the owner can move it. If you are refused under R9, another agent is
+talking to that company: do not try a colleague at the same company.
+
 TODO: full instructions.

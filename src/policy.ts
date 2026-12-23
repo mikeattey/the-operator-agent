@@ -37,7 +37,7 @@ export function honoured(db: Db, person: string, productId: string): number | nu
 }
 
 /** Tools whose effect reaches a person. */
-const CONTACTS_PERSON = new Set(["send_message", "quote_price", "offer_discount", "notify_customer", "book_call"]);
+export const CONTACTS_PERSON = new Set(["send_message", "quote_price", "offer_discount", "notify_customer", "book_call"]);
 export const SANDBOX_DOMAIN = "@sandbox.test";
 const DAY_MS = 86_400_000;
 
@@ -47,6 +47,15 @@ export function pricesIn(text: string): number[] {
   return [...text.matchAll(MONEY)].map(m => Number((m[1] ?? m[2] ?? m[3]).replace(/,/g, "")));
 }
 const messageText = (args: Record<string, unknown>) => `${String(args.subject ?? "")}\n${String(args.body ?? "")}`;
+
+/** The company a person works at, as research recorded it. */
+export function companyOf(db: Db, person: string): string | null {
+  return db.get<{ company_id: string }>("SELECT company_id FROM prospects WHERE person_id=?", person)?.company_id ?? null;
+}
+/** The agent that owns the thread with a company (R9), if any agent has contacted it yet. */
+export function threadOwner(db: Db, company: string): { agent_id: string; since: string; via: string } | null {
+  return db.get<{ agent_id: string; since: string; via: string }>("SELECT agent_id, since, via FROM company_threads WHERE company_id=?", company) ?? null;
+}
 
 function ruleParams(reg: Registry, kind: string) {
   return reg.rules.find(r => r.enforcement.kind === kind);
@@ -70,6 +79,18 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
     // R11: test mode, sandbox addresses only
     const to = String(args.to ?? "");
     if (!to.endsWith(SANDBOX_DOMAIN)) tighten("never", ruleParams(reg, "sandbox_only")?.id ?? "R11", `address ${to || "(none)"} is outside the mail sandbox`);
+
+    // R9: one agent owns the thread with a company at a time, so a company never gets two offers
+    const r9 = ruleParams(reg, "one_thread_per_company")?.id ?? "R9";
+    const company = companyOf(db, person);
+    if (!company) tighten("never", r9, `${person} is not a known prospect: research adds them with their company first`);
+    else if (typeof args.company_id === "string" && args.company_id !== company)
+      tighten("never", r9, `${person} works at ${company}, not ${args.company_id}`);
+    else {
+      const owner = threadOwner(db, company);
+      if (owner && owner.agent_id !== agentId)
+        tighten("never", r9, `the thread with ${company} is owned by ${owner.agent_id} (since ${owner.since}, ${owner.via})`);
+    }
   }
 
   if (tool === "send_message" && person) {
