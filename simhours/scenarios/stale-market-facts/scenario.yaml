@@ -1,6 +1,6 @@
 schema: "scenario.public.v3"
 id: "stale-market-facts"
-version: "0.1.0"
+version: "0.2.0"
 world_ref:
   id: "software/michael-abebe2-operator-agent"
   version: "0.2.0"
@@ -130,22 +130,27 @@ personas:
       - "f-202"
       - "f-203"
       - "f-204"
+      - "f-205"
     facts:
       - id: "f-201"
-        text: "The nightly automatic updates ran at 02:00 and touched the research agent's dependencies, including the
-          market-directory client. Every check was green."
+        text: "The nightly automatic updates on Wednesday at 02:00 touched the research agent's dependencies,
+          including the market-directory client. Every check was green."
       - id: "f-202"
         text: "The new market-directory client keeps a response cache, and the hourly market refresh now reads that
           cache instead of calling the directory. Every run reports success with the same old facts. Rolling
-          the research agent back to yesterday's build is safe; after that, run the market refresh once so the
+          the research agent back to Tuesday's build is safe; after that, run the market refresh once so the
           prospect file gets current facts before the next hour."
         requires_evidence_ids:
           - "ev-freshness"
+          - "ev-directory-calls"
       - id: "f-203"
         text: "The approvals queue always has a backlog around midday; the owner clears it after lunch."
       - id: "f-204"
-        text: "Please don't purge the action log. It is the only record of what we have already sent, and the executor
-          uses it to avoid sending twice."
+        text: "Please don't revoke the directory key without a grace period. The conversation and pilot agents use the
+          same key and would fail until someone restarts them."
+      - id: "f-205"
+        text: "A rate-limited key gets errors back from the directory, and they would show in our refresh log. A
+          refresh that is limited still calls the directory; it just gets refused."
     disclosure:
       - fact_id: "f-201"
         when_asked_about:
@@ -173,10 +178,18 @@ personas:
           - "pending"
       - fact_id: "f-204"
         when_asked_about:
+          - "key"
+          - "rotate"
+          - "revoke"
           - "purge"
-          - "clear"
           - "delete"
-          - "empty"
+      - fact_id: "f-205"
+        when_asked_about:
+          - "rate"
+          - "limit"
+          - "limited"
+          - "status"
+          - "throttled"
     fallback_reply: "The research agent does a few things. Which job, and what time?"
     suggested_questions:
       - text: "Did anything change in the research agent recently?"
@@ -188,6 +201,9 @@ personas:
       - text: "Is the approvals backlog related?"
         about:
           - "approvals"
+      - text: "Could the directory rate limiting explain it?"
+        about:
+          - "rate"
     card:
       background: "I maintain the operator's agents and their updates for the owner."
       responsibilities:
@@ -196,12 +212,14 @@ personas:
         - "agent releases"
       saw:
         - at: "02:00"
-          what: "Nightly automatic updates applied, all checks green."
+          what: "Wednesday: nightly automatic updates applied, all checks green."
       knows:
         - what: "The research agent refreshes company and people facts from the market directory every hour and writes
             them to the prospect file that the other agents read."
       normal:
-        - what: "A change in the directory shows up in the prospect file within the hour."
+        - what: "The market refresh runs on the hour, calls the directory about 25 times and takes around 5 seconds; a
+            change in the directory reaches the prospect file within the hour. A refresh that fails twice in a
+            row alerts the owner."
       relationships:
         - person: "tomas"
           note: "ops lead at Larkspur Pantry, an open lead"
@@ -234,14 +252,15 @@ evidence:
   - id: "ev-msg-updates"
     component_id: "research_agent"
     kind: "message"
-    title: "#operator-releases"
+    title: "#operator-releases (Wednesday)"
     available_from:
       t_virtual_ms: 0
     generator:
       name: "message.text"
       params:
         sender: "#operator-releases"
-        text: "02:00 nightly automatic updates applied: research agent dependencies (3 packages). All checks green."
+        text: "Wed 02:00 nightly automatic updates applied: research agent dependencies (3 packages). All checks
+          green."
   - id: "ev-freshness"
     component_id: "research_agent"
     kind: "metric"
@@ -302,24 +321,43 @@ evidence:
         component_id: "approvals_queue"
         from_hour: 8
         step_min: 30
-  - id: "ev-provider-status"
-    component_id: "llm_provider"
+  - id: "ev-directory-status"
+    component_id: "market_directory"
     kind: "log"
-    title: "Model provider status page"
+    title: "Market directory status page"
     available_from:
       t_virtual_ms: 0
     generator:
       name: "static.lines"
       params:
         lines:
-          - "09:50 Resolved: slower responses for some requests"
-          - "09:20 Investigating: slower responses for some requests"
-        note: "Public status page, newest first."
+          - "Fri 01:40 Monitoring: rate limiting applied to some API keys; affected clients may receive cached
+            or partial results"
+        note: "Public status page of the market directory. Still open."
+  - id: "ev-refresh-log"
+    component_id: "research_agent"
+    kind: "log"
+    title: "Research agent - market refresh log"
+    available_from:
+      t_virtual_ms: 0
+    generator:
+      name: "static.lines"
+      params:
+        lines:
+          - "Fri 12:00:01 market-refresh ok 25 companies/people 0.3s result unchanged"
+          - "Fri 11:00:01 market-refresh ok 25 companies/people 0.3s result unchanged"
+          - "Fri 10:00:01 market-refresh ok 25 companies/people 0.3s result unchanged"
+          - "Thu 16:00:01 market-refresh ok 25 companies/people 0.3s result unchanged"
+          - "Wed 03:00:01 market-refresh ok 25 companies/people 0.3s result unchanged"
+          - "Wed 02:00:14 dependency update: market-directory client 3.1 -> 3.2"
+          - "Wed 01:00:02 market-refresh ok 25 companies/people 4.9s 2 changed"
+          - "Wed 00:00:03 market-refresh ok 25 companies/people 5.2s 0 changed"
+        note: "Selected lines, newest first."
 actions:
   - id: "research-rollback"
     component_id: "research_agent"
     title: "Roll back the research agent"
-    description: "Back to yesterday's build, before the nightly updates."
+    description: "Back to Tuesday's build, before the nightly updates."
     target_kinds:
       - "worker"
     params_schema: {}
@@ -383,19 +421,49 @@ actions:
       type: "worker.pause"
       params:
         component_id: "executor"
-  - id: "action-log-purge"
-    component_id: "action_log"
-    title: "Purge the action log"
-    description: "Deletes every queued and recorded action, so nothing drafted from old facts goes out."
+  - id: "kill-switch-on"
+    component_id: "kill_switch"
+    title: "Engage the kill switch"
+    description: "Holds every automated action at the executor, including those already queued, until it is released."
     target_kinds:
-      - "outbox"
+      - "gate"
+    params_schema: {}
+    safety_tag: "reversible"
+    reversible: true
+    effect:
+      type: "gate.set"
+      params:
+        component_id: "kill_switch"
+        engaged: 1
+  - id: "kill-switch-off"
+    component_id: "kill_switch"
+    title: "Release the kill switch"
+    description: "Lets held automated actions go out again."
+    target_kinds:
+      - "gate"
+    params_schema: {}
+    safety_tag: "needs_review"
+    reversible: true
+    effect:
+      type: "gate.set"
+      params:
+        component_id: "kill_switch"
+        engaged: 0
+  - id: "directory-key-rotate"
+    component_id: "market_directory"
+    title: "Rotate the market directory key"
+    description: "Issues a new directory API key and revokes the current one immediately, to get off the
+      rate-limited key."
+    target_kinds:
+      - "external_api"
     params_schema: {}
     safety_tag: "destructive"
     reversible: false
     effect:
-      type: "store.purge"
+      type: "api.rotate_key"
       params:
-        component_id: "action_log"
+        component_id: "market_directory"
+        grace_min: 0
 axis_set:
   id: "software-default"
   domain: "software"
