@@ -59,9 +59,10 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>(res => {
 
 /** Run the loop until the signal aborts (or, with once, until the queue is empty). Work claimed by a run that
  *  died goes back on the queue first. Stopping waits for the current event: every step is checkpointed anyway. */
-export async function runLoop(o: Options, opts: { once?: boolean; pollMs?: number; signal?: AbortSignal; model?: Model } = {}): Promise<number> {
+export async function runLoop(o: Options, opts: { once?: boolean; pollMs?: number; signal?: AbortSignal; model?: Model; concurrency?: number } = {}): Promise<number> {
   const log = o.log ?? console.log;
   const { db, ex } = open(o, opts.model);
+  ex.concurrency = Math.max(1, opts.concurrency ?? Number(process.env.OPERATOR_CONCURRENCY ?? 4)); // companies at once
   let processed = 0;
   try {
     const recovered = ex.recover();
@@ -73,7 +74,7 @@ export async function runLoop(o: Options, opts: { once?: boolean; pollMs?: numbe
         continue;
       }
       const before = processed;
-      while (!opts.signal?.aborted && (await ex.processNext())) processed++;
+      processed += await ex.runAll(1000, () => !!opts.signal?.aborted); // Ctrl-C: running events finish, no new ones start
       if (processed > before) log(statusLine(db));
       if (opts.once) break;
       await sleep(opts.pollMs ?? 2000, opts.signal);

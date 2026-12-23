@@ -42,7 +42,7 @@ const pending = (db: Db) => db.all<{ approval_id: string; action_key: string }>(
 
 test("a person research has not added cannot be contacted; after add_prospect they can", async () => {
   const { db, ex } = setup({
-    outreach: [[send("ana")], [send("ana", "intro")]], // a refused key is never retried, so the retry is a new step
+    outreach: [[send("ana")], [send("ana")]], // the same message, proposed again once research has added her
     research: [[{ tool: "add_prospect", reason: "fits", args: { person_id: "ana", company_id: "acme", source: "market-dir" } }]],
   });
   ex.ingest("delegated", { agent: "outreach", person_id: "ana" }, "d1");

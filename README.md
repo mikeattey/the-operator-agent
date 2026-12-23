@@ -12,14 +12,15 @@ Work in progress. Full README, OFFER.md, RULES.md, ARCHITECTURE.md and the rest 
     npm run check            # type check + tests + registry check
     npm run registry:check   # load every registry entry and print the effective policy tiers
 
-    npm start                # run the loop (Ctrl-C stops after the current event)
+    npm start                # run the loop (Ctrl-C: running events finish, no new ones start)
     npm start -- --once      # process what is queued, then exit
     npm run owner -- help    # the owner's side, from another terminal: pending, approve, reject,
                              # honour, notices, kill on|off, assign, ingest, status
 
 Both sides share `data/operator.db` (git-ignored); traces go to `data/traces/`. Owner commands only queue
 events or flip the kill switch: the loop is the one place effects happen. Settings come from the environment:
-`OPERATOR_DB`, `OPERATOR_TRACES` (`off` to disable), `OPERATOR_ROOT`, `OPERATOR_MODEL`.
+`OPERATOR_DB`, `OPERATOR_TRACES` (`off` to disable), `OPERATOR_ROOT`, `OPERATOR_CONCURRENCY` (companies handled at
+once, default 4; one company's events always run in order), `OPERATOR_MODEL`.
 
 Models (`OPERATOR_MODEL`): `dry-run` builds each agent's context and proposes nothing, for free. `openrouter`
 calls a real model through any OpenAI-compatible API (OpenRouter by default; `LLM_BASE_URL` for another), one

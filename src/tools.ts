@@ -76,6 +76,12 @@ export const TOOLS: Record<string, ToolImpl> = {
     execute: (a, key, c) => sandboxSend(c.db, { key, person_id: str(a.person_id, "person_id"), to: str(a.to, "to"), subject: a.subject as string | undefined, body: str(a.body, "body") }),
     summary: a => `Quote ${a.amount} for ${a.product_id} to ${a.to}`,
   },
+  notify_customer: {
+    // one message per order status: a status reported twice (a redelivered event, a retried run) is told once
+    key: a => `notify:${str(a.person_id, "person_id")}:${str(a.order_id, "order_id")}:${str(a.status, "status")}`,
+    execute: (a, key, c) => sandboxSend(c.db, { key, person_id: str(a.person_id, "person_id"), to: str(a.to, "to"), subject: a.subject as string | undefined, body: str(a.body, "body") }),
+    summary: a => `Tell ${a.to} order ${a.order_id} is ${a.status}: ${String(a.subject ?? "")}`,
+  },
   record_opt_out: {
     params: obj({ person_id: PERSON, source_message: S("the id of the message in which they asked") }, ["person_id", "source_message"]),
     key: a => `optout:${str(a.person_id, "person_id")}`,

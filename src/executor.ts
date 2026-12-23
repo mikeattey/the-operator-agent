@@ -31,10 +31,15 @@ export interface ExecutorOptions {
   tools?: Record<string, ToolImpl>;
   /** Fault injection for tests and the sales-week chaos runs. */
   faults?: { crashAfterEffect?: string; crashAfterModel?: boolean };
+  /** How many lanes (companies) run at once. Default 1: one event at a time, in queue order. */
+  concurrency?: number;
 }
 
 /** Events that carry a prospect's own words. */
 const FROM_PROSPECTS = new Set(["reply_received"]);
+
+/** The thread of a company whose pilot is running is held by the pilot, marked by this prefix on its "via". */
+const PILOT = "pilot";
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
@@ -43,6 +48,7 @@ export class Executor {
   private providers: Partial<Record<string, Provider>>; private tools: Record<string, ToolImpl>;
   readonly memory: Memory;
   faults: NonNullable<ExecutorOptions["faults"]>;
+  concurrency: number;
 
   constructor(o: ExecutorOptions) {
     this.db = o.db; const r = o.reg; this.source = typeof r === "function" ? r : () => r; this.model = o.model; this.tracer = o.tracer;
@@ -55,7 +61,7 @@ export class Executor {
         : "(no prospect named in this event)",
       ...(o.providers ?? {}),
     };
-    this.tools = o.tools ?? TOOLS; this.faults = o.faults ?? {};
+    this.tools = o.tools ?? TOOLS; this.faults = o.faults ?? {}; this.concurrency = Math.max(1, o.concurrency ?? 1);
   }
 
   /** The registry as it is now. Every policy check reads through here, so a price the owner just changed is the
@@ -117,14 +123,30 @@ export class Executor {
     this.setThread(company_id, to_agent, `owner${note ? `: ${note}` : ""}`, event.event_id);
   }
 
-  /** A reply from a company hands its thread to the agent that answers replies: outreach opened it, conversation
-   *  carries it on. Only when exactly one agent that can contact people takes the reply. */
-  private handOverOnReply(event: Event, agents: Agent[]): void {
-    const person = event.payload.person_id;
-    if (typeof person !== "string") return;
-    const company = companyOf(this.db, person);
+  /** The company an event is about: named, or the company of the person it names. */
+  private eventCompany(event: Event): string | null {
+    if (typeof event.payload.company_id === "string") return event.payload.company_id;
+    return typeof event.payload.person_id === "string" ? companyOf(this.db, event.payload.person_id) : null;
+  }
+
+  /** R9 handovers, each to the one agent taking the event that can contact people:
+   *  - a reply from a company passes its thread to the agent that answers replies (outreach opened it,
+   *    conversation carries it on), except while the company is in a pilot;
+   *  - a pilot order event passes it to pilot delivery, which keeps it for the pilot (replies go there too). */
+  private handOver(event: Event, agents: Agent[]): void {
+    const via = event.kind === "reply_received" ? `reply ${event.event_id}`
+      : event.kind === "order_status_changed" ? `${PILOT} order ${String(event.payload.order_id ?? "?")} (${event.event_id})` : null;
+    if (!via) return;
+    const company = this.eventCompany(event);
+    if (!company) return;
+    if (event.kind === "reply_received" && this.inPilot(company)) return;
     const takers = agents.filter(a => [...CONTACTS_PERSON].some(t => a.tools.some(x => x.name === t)));
-    if (company && takers.length === 1) this.setThread(company, takers[0].id, `reply ${event.event_id}`, event.event_id);
+    if (takers.length === 1) this.setThread(company, takers[0].id, via, event.event_id);
+  }
+
+  private inPilot(company: string): string | null {
+    const t = this.db.get<{ agent_id: string; via: string }>("SELECT agent_id, via FROM company_threads WHERE company_id=?", company);
+    return t && t.via.startsWith(PILOT) ? t.agent_id : null;
   }
 
   private setThread(company: string, agentId: string, via: string, eventId?: string): void {
@@ -142,23 +164,50 @@ export class Executor {
     return r.changes;
   }
 
+  /** The lane an event runs in: its company, so one company's events run in order while different companies
+   *  run side by side. An owner decision runs in the lane of the action it decides. No company: the general lane. */
+  laneOf(kind: string, payload: Record<string, unknown>): string {
+    let p = payload;
+    if (kind === "owner_decision" && typeof payload.approval_id === "string") {
+      const a = this.db.get<{ args: string }>("SELECT a.args FROM approvals p JOIN actions a USING (action_key) WHERE p.approval_id=?", payload.approval_id);
+      if (a) p = JSON.parse(a.args);
+    }
+    if (typeof p.company_id === "string") return `company:${p.company_id}`;
+    const company = typeof p.person_id === "string" ? companyOf(this.db, p.person_id) : null;
+    return company ? `company:${company}` : "general";
+  }
+
+  /** Claim the oldest queued event whose lane is free: not busy, and with no older event still queued in it. */
+  private claim(busy: ReadonlySet<string>): { event: Event; lane: string } | undefined {
+    return this.db.tx(() => {
+      const rows = this.db.all<{ event_id: string; kind: string; payload: string }>("SELECT event_id, kind, payload FROM events WHERE state='queued' ORDER BY received_at, rowid LIMIT 500");
+      const blocked = new Set(busy);
+      for (const row of rows) {
+        const payload = JSON.parse(row.payload) as Record<string, unknown>;
+        const lane = this.laneOf(row.kind, payload);
+        if (blocked.has(lane)) continue; // an older event of this lane is running or still waiting
+        this.db.run("UPDATE events SET state='running', attempts=attempts+1, updated_at=? WHERE event_id=?", this.db.now(), row.event_id);
+        return { event: { event_id: row.event_id, kind: row.kind, payload }, lane };
+      }
+      return undefined;
+    });
+  }
+
   /** Process one queued event. Returns false when there is nothing to do or the kill switch is on. */
   async processNext(): Promise<boolean> {
     if (this.db.isKilled()) return false;
-    const ev = this.db.tx(() => {
-      const row = this.db.get<{ event_id: string; kind: string; payload: string }>("SELECT event_id, kind, payload FROM events WHERE state='queued' ORDER BY received_at, rowid LIMIT 1");
-      if (!row) return undefined;
-      this.db.run("UPDATE events SET state='running', attempts=attempts+1, updated_at=? WHERE event_id=?", this.db.now(), row.event_id);
-      return row;
-    });
-    if (!ev) return false;
-    const event: Event = { event_id: ev.event_id, kind: ev.kind, payload: JSON.parse(ev.payload) };
+    const c = this.claim(new Set());
+    return c ? this.process(c.event) : false;
+  }
+
+  /** Run one claimed event to the end. False when the kill switch stopped it (it goes back on the queue). */
+  private async process(event: Event): Promise<boolean> {
     try {
       if (event.kind === "owner_decision") await this.applyDecision(event);
       else if (event.kind === "thread_assignment") this.applyThreadAssignment(event);
       else {
         const agents = this.agentsFor(event);
-        if (event.kind === "reply_received") this.handOverOnReply(event, agents);
+        this.handOver(event, agents);
         this.flagInstructions(event);
         for (const agent of agents) await this.runAgent(event, agent);
       }
@@ -176,13 +225,45 @@ export class Executor {
     return true;
   }
 
-  async runAll(max = 1000): Promise<number> {
-    let n = 0;
-    while (n < max && (await this.processNext())) n++;
+  /** Process queued events until none is left (or max), up to `concurrency` at a time, one per lane. While a
+   *  model call is awaited, other lanes go on. Database steps are synchronous, so they never interleave inside a
+   *  transaction. With concurrency 1 this is one event at a time, in queue order. */
+  async runAll(max = 1000, stop: () => boolean = () => false): Promise<number> {
+    if (this.concurrency <= 1) {
+      let n = 0;
+      while (n < max && !stop() && (await this.processNext())) n++;
+      return n;
+    }
+    const running = new Map<string, Promise<void>>();
+    let n = 0, stopped = false, failure: unknown;
+    while (!stopped && failure === undefined) {
+      const c = n < max && running.size < this.concurrency && !stop() && !this.db.isKilled() ? this.claim(new Set(running.keys())) : undefined;
+      if (c) {
+        n++;
+        running.set(c.lane, this.process(c.event)
+          .then(ok => { if (!ok) stopped = true; }, e => { failure ??= e; })
+          .finally(() => running.delete(c.lane)));
+        continue;
+      }
+      if (!running.size) break;
+      await Promise.race(running.values());
+    }
+    await Promise.all(running.values());
+    if (failure !== undefined) throw failure;
     return n;
   }
 
   private agentsFor(event: Event): Agent[] {
+    // during a pilot the agent running it answers the customer: their replies go to it, whoever they were sent to
+    if (event.kind === "reply_received") {
+      const company = this.eventCompany(event);
+      const pilot = company ? this.inPilot(company) : null;
+      const agent = pilot ? this.reg.agents.get(pilot) : undefined;
+      if (agent) {
+        if (event.payload.agent !== agent.id) this.tracer.write({ ts: this.db.now(), step: "control", event_id: event.event_id, agent: agent.id, reason: `reply routed to ${agent.id}: ${company} is in a pilot` });
+        return [agent];
+      }
+    }
     const target = event.payload.agent;
     if (typeof target === "string") {
       const a = this.reg.agents.get(target);
@@ -236,7 +317,11 @@ export class Executor {
     catch (e) { key = `${runId}:${index}:${pa.tool}:bad-args`; pa = { ...pa, reason: `${pa.reason} [${(e as Error).message}]` }; }
 
     const existing = this.db.get<ActionRow>("SELECT * FROM actions WHERE action_key=?", key);
-    if (existing) {
+    // A refusal at proposal time is not final: the facts that decided it can change (research adds the person, the
+    // owner moves a thread, an offer is approved). Proposed again, it is checked again. Not retried: anything the
+    // owner decided (approved, rejected, or refused when it was rechecked after approval), done, or in flight.
+    const retry = existing?.state === "refused" && !this.db.get("SELECT 1 FROM approvals WHERE action_key=?", key);
+    if (existing && !retry) {
       if (existing.state === "executing" || existing.state === "approved") { // crashed before or during the effect: finish it (the service dedupes on the key)
         this.perform(key);
         return "continue";
@@ -250,7 +335,9 @@ export class Executor {
     if (!impl && d.tier !== "never") d = { tier: "never", rule: null, reason: `${pa.tool} has no implementation yet` };
     const now = this.db.now();
     const insert = (state: string) => {
-      this.db.run("INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+      if (retry) this.db.run("UPDATE actions SET run_id=?, agent_id=?, args=?, tier=?, rule=?, reason=?, state=?, updated_at=? WHERE action_key=?",
+        runId, agent.id, JSON.stringify(pa.args), d.tier, d.rule, `${pa.reason} | policy: ${d.reason} | checked again after a refusal`, state, now, key);
+      else this.db.run("INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         key, runId, agent.id, pa.tool, JSON.stringify(pa.args), d.tier, d.rule, `${pa.reason} | policy: ${d.reason}`, state, null, now, now);
       // R9: the first contact the policy lets through claims the company's thread for this agent, before any
       // effect or approval, so a second agent proposing at the same time is refused instead of both waiting
@@ -258,7 +345,7 @@ export class Executor {
       const company = person && state !== "refused" && CONTACTS_PERSON.has(pa.tool) ? companyOf(this.db, person) : null;
       if (company && !this.db.get("SELECT 1 FROM company_threads WHERE company_id=?", company)) this.setThread(company, agent.id, `first contact ${key}`, String(base.event_id ?? ""));
     };
-    const trace = (state: string) => this.tracer.write({ ts: this.db.now(), step: "action", ...base, action: { tool: pa.tool, key, tier: d.tier, state, rule: d.rule }, reason: `${pa.reason} | policy: ${d.reason}` });
+    const trace = (state: string) => this.tracer.write({ ts: this.db.now(), step: "action", ...base, action: { tool: pa.tool, key, tier: d.tier, state, rule: d.rule }, reason: `${pa.reason} | policy: ${d.reason}${retry ? " | checked again after a refusal" : ""}` });
 
     if (d.tier === "never") { insert("refused"); trace("refused"); return "continue"; }
     if (d.tier === "await_owner") {
