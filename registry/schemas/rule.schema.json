@@ -202,6 +202,13 @@
             "kind": {
               "type": "string",
               "const": "spend_cap"
+            },
+            "urgent_allowance_pct": {
+              "default": 25,
+              "description": "how far past the cap urgent work (a person's reply) may go, in percent",
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
             }
           },
           "required": [

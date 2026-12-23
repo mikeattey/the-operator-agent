@@ -12,6 +12,7 @@ import { Executor } from "./executor.js";
 import { ScriptedModel, type Model } from "./model.js";
 import { LlmModel, llmConfig } from "./llm.js";
 import { registrySource, type Registry } from "./registry/load.js";
+import { spendSummary } from "./spend.js";
 import { Tracer } from "./trace.js";
 
 export interface Options {
@@ -49,7 +50,7 @@ function open(o: Options, model?: Model) {
   const tracer = new Tracer(o.traces);
   const reg = registrySource(o.root);
   const ex = new Executor({ db, reg, model: model ?? makeModel(o.model, reg), tracer });
-  return { db, ex, tracer };
+  return { db, ex, tracer, reg };
 }
 
 const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>(res => {
@@ -107,7 +108,7 @@ export const USAGE = `owner commands (npm run owner -- <command>):
 export function ownerCommand(argv: string[], o: Options): { out: string; code: number } {
   const [cmd, ...a] = argv;
   if (!cmd || cmd === "help" || cmd === "--help") return { out: USAGE, code: cmd ? 0 : 1 };
-  const { db, ex } = open(o, makeModel("dry-run")); // commands never call a model
+  const { db, ex, reg } = open(o, makeModel("dry-run")); // commands never call a model
   try {
     switch (cmd) {
       case "status": {
@@ -118,6 +119,7 @@ export function ownerCommand(argv: string[], o: Options): { out: string; code: n
           `events:  ${by("SELECT state k, COUNT(*) n FROM events GROUP BY state ORDER BY state")}`,
           `actions: ${by("SELECT state k, COUNT(*) n FROM actions GROUP BY state ORDER BY state")}`,
           `threads: ${threads.map(t => `${t.company_id}=${t.agent_id}`).join(", ") || "none"}`,
+          spendSummary(reg(), db),
           statusLine(db),
         ].join("\n") };
       }

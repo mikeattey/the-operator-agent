@@ -43,6 +43,12 @@ CREATE TABLE IF NOT EXISTS company_threads (   -- R9: the one agent that may con
 CREATE TABLE IF NOT EXISTS price_holds (       -- the owner chose to honour a quote a person already holds after the price changed
   person_id TEXT NOT NULL, product_id TEXT NOT NULL, amount REAL NOT NULL, approval_id TEXT NOT NULL, decided_at TEXT NOT NULL,
   PRIMARY KEY (person_id, product_id));
+CREATE TABLE IF NOT EXISTS model_spend (       -- R12: what each model call cost, by UTC day
+  spend_id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, run_id TEXT NOT NULL, agent_id TEXT NOT NULL, model TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS model_spend_day ON model_spend (day, agent_id);
+CREATE TABLE IF NOT EXISTS deferred (          -- R12: events waiting for a cap to have room (events.state = 'deferred')
+  event_id TEXT PRIMARY KEY, scope TEXT NOT NULL, since TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
 `;
 
