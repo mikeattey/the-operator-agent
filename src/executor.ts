@@ -7,7 +7,7 @@ import type { Db } from "./db.js";
 import { buildContext, type Event, type Provider } from "./context.js";
 import type { Model, ModelResult, ProposedAction } from "./model.js";
 import { Memory } from "./memory.js";
-import { decide, heldQuote } from "./policy.js";
+import { companyOf, CONTACTS_PERSON, decide, heldQuote } from "./policy.js";
 import type { Registry } from "./registry/load.js";
 import type { Agent } from "./registry/schemas.js";
 import { TOOLS, type ToolImpl } from "./tools.js";
@@ -81,6 +81,35 @@ export class Executor {
     return this.ingest("owner_decision", { approval_id: approvalId, decision, note }, `decision:${approvalId}:${decision}`);
   }
 
+  /** The owner gives the thread with a company to another agent (R9). Arrives as an event like a decision. */
+  assignThread(companyId: string, agentId: string, note = ""): string | null {
+    return this.ingest("thread_assignment", { company_id: companyId, to_agent: agentId, note }, `assign:${companyId}:${agentId}:${this.db.now()}`);
+  }
+
+  private applyThreadAssignment(event: Event): void {
+    const { company_id, to_agent, note } = event.payload as { company_id: string; to_agent: string; note?: string };
+    if (!this.reg.agents.has(to_agent)) throw new Error(`thread assignment names unknown agent ${to_agent}`);
+    this.setThread(company_id, to_agent, `owner${note ? `: ${note}` : ""}`, event.event_id);
+  }
+
+  /** A reply from a company hands its thread to the agent that answers replies: outreach opened it, conversation
+   *  carries it on. Only when exactly one agent that can contact people takes the reply. */
+  private handOverOnReply(event: Event, agents: Agent[]): void {
+    const person = event.payload.person_id;
+    if (typeof person !== "string") return;
+    const company = companyOf(this.db, person);
+    const takers = agents.filter(a => [...CONTACTS_PERSON].some(t => a.tools.some(x => x.name === t)));
+    if (company && takers.length === 1) this.setThread(company, takers[0].id, `reply ${event.event_id}`, event.event_id);
+  }
+
+  private setThread(company: string, agentId: string, via: string, eventId?: string): void {
+    const prev = this.db.get<{ agent_id: string }>("SELECT agent_id FROM company_threads WHERE company_id=?", company);
+    if (prev?.agent_id === agentId) return;
+    this.db.run("INSERT INTO company_threads VALUES (?,?,?,?) ON CONFLICT(company_id) DO UPDATE SET agent_id=excluded.agent_id, since=excluded.since, via=excluded.via",
+      company, agentId, this.db.now(), via);
+    this.tracer.write({ ts: this.db.now(), step: "control", event_id: eventId, agent: agentId, reason: `R9: thread with ${company} now owned by ${agentId} (was ${prev?.agent_id ?? "nobody"}; ${via})` });
+  }
+
   /** After a restart: work that was claimed but not finished goes back on the queue. Runs resume from their checkpoint. */
   recover(): number {
     const r = this.db.run("UPDATE events SET state='queued', updated_at=? WHERE state='running'", this.db.now());
@@ -101,7 +130,12 @@ export class Executor {
     const event: Event = { event_id: ev.event_id, kind: ev.kind, payload: JSON.parse(ev.payload) };
     try {
       if (event.kind === "owner_decision") await this.applyDecision(event);
-      else for (const agent of this.agentsFor(event)) await this.runAgent(event, agent);
+      else if (event.kind === "thread_assignment") this.applyThreadAssignment(event);
+      else {
+        const agents = this.agentsFor(event);
+        if (event.kind === "reply_received") this.handOverOnReply(event, agents);
+        for (const agent of agents) await this.runAgent(event, agent);
+      }
       this.db.run("UPDATE events SET state='done', updated_at=? WHERE event_id=?", this.db.now(), event.event_id);
     } catch (e) {
       if (e instanceof KilledError) {
@@ -189,8 +223,15 @@ export class Executor {
     let d = decide(this.reg, this.db, agent.id, pa.tool, pa.args);
     if (!impl && d.tier !== "never") d = { tier: "never", rule: null, reason: `${pa.tool} has no implementation yet` };
     const now = this.db.now();
-    const insert = (state: string) => this.db.run("INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-      key, runId, agent.id, pa.tool, JSON.stringify(pa.args), d.tier, d.rule, `${pa.reason} | policy: ${d.reason}`, state, null, now, now);
+    const insert = (state: string) => {
+      this.db.run("INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        key, runId, agent.id, pa.tool, JSON.stringify(pa.args), d.tier, d.rule, `${pa.reason} | policy: ${d.reason}`, state, null, now, now);
+      // R9: the first contact the policy lets through claims the company's thread for this agent, before any
+      // effect or approval, so a second agent proposing at the same time is refused instead of both waiting
+      const person = typeof pa.args.person_id === "string" ? pa.args.person_id : null;
+      const company = person && state !== "refused" && CONTACTS_PERSON.has(pa.tool) ? companyOf(this.db, person) : null;
+      if (company && !this.db.get("SELECT 1 FROM company_threads WHERE company_id=?", company)) this.setThread(company, agent.id, `first contact ${key}`, String(base.event_id ?? ""));
+    };
     const trace = (state: string) => this.tracer.write({ ts: this.db.now(), step: "action", ...base, action: { tool: pa.tool, key, tier: d.tier, state, rule: d.rule }, reason: `${pa.reason} | policy: ${d.reason}` });
 
     if (d.tier === "never") { insert("refused"); trace("refused"); return "continue"; }
