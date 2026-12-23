@@ -13,7 +13,14 @@ export interface ToolImpl {
   execute(args: Record<string, unknown>, key: string, ctx: ToolCtx): unknown;
   /** Text shown to the owner when this action waits for approval. */
   summary?(args: Record<string, unknown>): string;
+  /** JSON Schema of the arguments, shown to the model. The model adapter adds a required "reason". */
+  params?: Record<string, unknown>;
 }
+
+const S = (description: string) => ({ type: "string", description });
+const obj = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", properties, required, additionalProperties: false });
+const PERSON = S("the person's id, as in the prospect file");
+const TO = S("the person's address; test mode allows @sandbox.test only");
 
 const short = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 12);
 const str = (v: unknown, name: string): string => {
@@ -43,6 +50,7 @@ export function addProspect(db: Db, person: string, company: string, by: string)
 
 export const TOOLS: Record<string, ToolImpl> = {
   add_prospect: {
+    params: obj({ person_id: PERSON, company_id: S("the company they work at"), source: S("where you found them, e.g. a market directory id") }, ["person_id", "company_id", "source"]),
     key: a => `prospect:${str(a.person_id, "person_id")}`,
     execute: (a, _k, c) => {
       const person = str(a.person_id, "person_id"), company = str(a.company_id, "company_id");
@@ -52,20 +60,24 @@ export const TOOLS: Record<string, ToolImpl> = {
     },
   },
   draft_message: {
+    params: obj({ person_id: PERSON, subject: S("subject line"), body: S("message text") }, ["person_id", "subject", "body"]),
     key: (a, c) => `draft:${c.runId}:${short(JSON.stringify(a))}`,
     execute: a => ({ draft: a.body }),
   },
   send_message: {
+    params: obj({ person_id: PERSON, to: TO, subject: S("subject line"), body: S("message text, with no prices: prices go through quote_price"), step: S("first, followup-1, followup-2 ... for outreach; leave out when replying"), in_reply_to: S("the id of the message you are answering"), product_id: S("the product the message is about"), claim_ids: { type: "array", items: { type: "string" }, description: "ids of product claims the message makes; every claim must be listed" } }, ["person_id", "to", "subject", "body"]),
     key: sendKey,
     execute: (a, key, c) => sandboxSend(c.db, { key, person_id: str(a.person_id, "person_id"), to: str(a.to, "to"), subject: a.subject as string | undefined, body: str(a.body, "body") }),
     summary: a => `Send to ${a.to}: ${String(a.subject ?? "")}\n${String(a.body ?? "").slice(0, 300)}`,
   },
   quote_price: {
+    params: obj({ person_id: PERSON, to: TO, product_id: S("the product being quoted"), amount: { type: "number", description: "the price, exactly as in the product entry" }, subject: S("subject line"), body: S("message text; every amount in it must be in the product entry") }, ["person_id", "to", "product_id", "amount", "subject", "body"]),
     key: a => `quote:${str(a.person_id, "person_id")}:${str(a.product_id, "product_id")}:${a.amount}`,
     execute: (a, key, c) => sandboxSend(c.db, { key, person_id: str(a.person_id, "person_id"), to: str(a.to, "to"), subject: a.subject as string | undefined, body: str(a.body, "body") }),
     summary: a => `Quote ${a.amount} for ${a.product_id} to ${a.to}`,
   },
   record_opt_out: {
+    params: obj({ person_id: PERSON, source_message: S("the id of the message in which they asked") }, ["person_id", "source_message"]),
     key: a => `optout:${str(a.person_id, "person_id")}`,
     execute: (a, _k, c) => {
       const person = str(a.person_id, "person_id"), source = str(a.source_message, "source_message");
@@ -75,6 +87,7 @@ export const TOOLS: Record<string, ToolImpl> = {
     },
   },
   write_memory: {
+    params: obj({ scope: { type: "string", enum: ["prospect", "work", "business"] }, subject: S("e.g. person:ines, company:fenwick"), kind: { type: "string", enum: ["fact", "preference", "request", "objection", "commitment", "event", "owner_edit", "lesson"] }, key: S("short name for what this is"), value: S("the content; no prices except in a commitment"), source: S("message id, run id or other source") }, ["scope", "subject", "kind", "key", "value", "source"]),
     // same entry from a retried run = same key; a changed value is a new entry that replaces the old one
     key: a => `mem:${str(a.scope, "scope")}:${str(a.subject, "subject")}:${str(a.key, "key")}:${short(String(a.value))}`,
     execute: (a, _k, c) => {
@@ -88,6 +101,7 @@ export const TOOLS: Record<string, ToolImpl> = {
     },
   },
   forget_entry: {
+    params: obj({ entry_id: S("one entry to forget"), subject: S("or every entry about a subject"), reason: S("who asked, and why") }, ["reason"]),
     key: a => `forget:${typeof a.entry_id === "string" ? a.entry_id : str(a.subject, "subject")}`,
     execute: (a, _k, c) => {
       const target = typeof a.entry_id === "string" ? { entry_id: a.entry_id } : { subject: str(a.subject, "subject") };

@@ -4,19 +4,21 @@
 //   npm run owner -- <command> ...     the owner's side, from another terminal (see USAGE)
 // Both sides open the same SQLite file. Owner commands only put events on the queue or flip the kill switch;
 // the loop is the one place effects happen, through the action log, so a decision is applied exactly once.
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Db } from "./db.js";
 import { Executor } from "./executor.js";
 import { ScriptedModel, type Model } from "./model.js";
-import { registrySource } from "./registry/load.js";
+import { LlmModel, llmConfig } from "./llm.js";
+import { registrySource, type Registry } from "./registry/load.js";
 import { Tracer } from "./trace.js";
 
 export interface Options {
   root: string;     // repository root: registry/ and prompts/ are read from here, live
   db: string;       // state file
   traces: string | null;
-  model: string;    // "dry-run" until a model adapter is added
+  model: string;    // "dry-run" or "openrouter" (any OpenAI-compatible API, see src/llm.ts)
   log?: (line: string) => void;
 }
 
@@ -30,17 +32,23 @@ export function defaults(env: NodeJS.ProcessEnv = process.env): Options {
   };
 }
 
-/** The model the agents use. dry-run proposes nothing: events are taken, contexts built and traced, no action
- *  is proposed. It exercises everything up to the model without spending. */
-export function makeModel(name: string): Model {
+/** The model the agents use.
+ *  dry-run     proposes nothing: events are taken, contexts built and traced. Exercises everything up to the model.
+ *  openrouter  a real model through any OpenAI-compatible API (OpenRouter by default); needs LLM_API_KEY. */
+export function makeModel(name: string, reg?: () => Registry, env: NodeJS.ProcessEnv = process.env): Model {
   if (name === "dry-run") return new ScriptedModel(() => []);
-  throw new Error(`model "${name}" is not available yet; use OPERATOR_MODEL=dry-run`);
+  if (name === "openrouter" || name === "llm") {
+    if (!reg) throw new Error("a real model needs the registry (prompts, rules, tools)");
+    return new LlmModel(llmConfig(env), reg);
+  }
+  throw new Error(`model "${name}" is not available; use OPERATOR_MODEL=dry-run or OPERATOR_MODEL=openrouter`);
 }
 
-function open(o: Options, model = makeModel(o.model)) {
+function open(o: Options, model?: Model) {
   const db = new Db(o.db);
   const tracer = new Tracer(o.traces);
-  const ex = new Executor({ db, reg: registrySource(o.root), model, tracer });
+  const reg = registrySource(o.root);
+  const ex = new Executor({ db, reg, model: model ?? makeModel(o.model, reg), tracer });
   return { db, ex, tracer };
 }
 
@@ -166,6 +174,9 @@ export function ownerCommand(argv: string[], o: Options): { out: string; code: n
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [mode, ...rest] = process.argv.slice(2);
+  // secrets and settings come from .env at the repository root (git-ignored); values already set win
+  const envFile = join(resolve(process.env.OPERATOR_ROOT ?? resolve(import.meta.dirname, "..")), ".env");
+  if (existsSync(envFile)) process.loadEnvFile(envFile);
   const o = defaults();
   if (mode === "owner") {
     const r = ownerCommand(rest, o);
