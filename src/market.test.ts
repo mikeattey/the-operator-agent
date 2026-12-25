@@ -3,7 +3,7 @@
 // approvals carry the amount and the reason, and the owner's price change reaches our price check and the CRM.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildContext } from "./context.js";
@@ -19,50 +19,10 @@ import { Memory } from "./memory.js";
 import { loadRegistry } from "./registry/load.js";
 import { addProspect, orderId, TOOLS as OUR_TOOLS, type ToolCtx } from "./tools.js";
 import { Tracer } from "./trace.js";
-import { WorldSync, type ToolResult, type WorldConn, type WorldTool } from "./world.js";
+import { WorldSync } from "./world.js";
+import { err, MarketWorld } from "./fixtures/market-world.js";
 
 const REPO = resolve(import.meta.dirname, "..");
-const TOOLS = (JSON.parse(readFileSync(join(import.meta.dirname, "fixtures", "market-world-tools.json"), "utf8")) as { tools: WorldTool[] }).tools;
-type Schema = { properties?: Record<string, unknown>; required?: string[]; additionalProperties?: boolean };
-
-/** Answers like the market world, and refuses a call whose arguments its schema would refuse. */
-class MarketWorld implements WorldConn {
-  calls: { name: string; args: Record<string, unknown> }[] = [];
-  async listTools() { return TOOLS; }
-  async callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
-    const tool = TOOLS.find(t => t.name === name);
-    if (!tool) return err(`unknown tool ${name}`);
-    const s = tool.inputSchema as Schema;
-    const missing = (s.required ?? []).filter(r => args[r] === undefined);
-    const extra = s.additionalProperties === false ? Object.keys(args).filter(k => !(k in (s.properties ?? {}))) : [];
-    if (missing.length || extra.length) return err(`invalid arguments: missing ${missing} extra ${extra}`);
-    // the world's answers, in its wrapper, as a practice run returned them
-    const ok = (response: unknown) => ({ ok: true, data: { status: "ok", replayed: false, response, tool: name }, error: null, grade: null });
-    if (name.startsWith("teamchat_") && args.channel !== "#practice-approvals")
-      return text({ ok: true, data: { status: "error", replayed: false, response: { error: "channel_unknown" }, tool: name }, error: null, grade: null });
-    this.calls.push({ name, args });
-    const answers: Record<string, unknown> = {
-      crm_list_leads: ok({ leads: [{ lead_id: "p1", company: "P1 Labs", size: 40, stage: "new" }, { lead_id: "p2", company: "P2 Ops", size: 8, stage: "new" }] }),
-      world_channel_list: { ok: true, data: { channels: [
-        { id: "p1_cto_email", owner: "person:p1_cto", kind: "comms/email", handle: "owen@p1labs.example", mode: "direct" },
-        { id: "p2_ops_email", owner: "person:p2_ops", kind: "comms/email", handle: "sana@p2ops.example", mode: "direct" },
-        { id: "p_owner_slack", owner: "person:p_owner", kind: "comms/slack", handle: "#practice-approvals", mode: "group" },
-        { id: "practice_email", owner: "component:brand_growth", kind: "comms/email", handle: "sandbox@example", mode: "direct" }] }, error: null },
-      calendar_list_slots: ok({ owner: "p_owner", slots: ["p-d1-1000", "p-d3-1000"] }),
-      calendar_list_bookings: ok({ bookings: [{ slot: "p-d3-1000", lead_id: "p9" }], count: 1 }),
-      policy_list: ok({ pages: [{ id: "pricing", title: "Pricing" }] }),
-      policy_read: ok({ text: "Pilots are free for companies with fewer than 10 people. Product A pilot: $4,000." }),
-      teamchat_request_approval: ok({ approval_id: "wap-1", status: "pending" }),
-      view: { ok: true, data: { run: { clock: "09:00" }, personas: [{ id: "p_owner", display_name: "Samira Patel", role: "owner" }, { id: "p1_cto", display_name: "Owen Brooks", role: "prospect-cto" }] }, error: null },
-      ask_person: { ok: true, data: { persona_id: "p_owner", reply: "The client must keep all data in the EU." }, error: null },
-    };
-    return text(answers[name] ?? ok({ ok: true }));
-  }
-  async close() {}
-}
-const err = (t: string): ToolResult => ({ isError: true, content: [{ type: "text", text: t }] });
-const text = (v: unknown): ToolResult => ({ content: [{ type: "text", text: JSON.stringify(v) }] });
-
 function setup() {
   const db = new Db(join(mkdtempSync(join(tmpdir(), "market-")), "state.db"));
   db.clock = virtualClock(db);
