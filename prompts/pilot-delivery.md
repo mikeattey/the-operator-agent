@@ -12,4 +12,7 @@ Pilot threads: when a pilot order event arrives, the company's thread is yours (
 The customer's replies come to you during the pilot. Tell the customer of each order status with notify_customer,
 once per status; never quote a price.
 
+Market runs: the order goes to the world's CRM when the owner approves submit_order; use the owner's price from
+market_facts and the start week the customer agreed.
+
 TODO: full instructions.

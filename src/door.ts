@@ -176,6 +176,18 @@ export class FrontDoor {
         const ev = this.d.ingest("owner_decision", { ...d, market_event_id: a.event_id }, `decision:${d.approval_id}:${d.decision}`);
         return { event_id: a.event_id, status: "accepted", ack: ev ?? undefined, summary: `${d.approval_id} ${d.decision}` };
       }
+      if (a.kind === "owner.changed") {
+        // the owner's new rule: a price is applied in code at once (quotes are checked against it), the world's CRM
+        // is updated by WorldSync, and the lead agent is told so the plan and the people who hold quotes follow
+        const db = this.d.db;
+        db.run("INSERT OR IGNORE INTO owner_changes (event_id, run_id, payload, state, at) VALUES (?,?,?,?,?)", `${run}:${a.event_id}`, run, JSON.stringify(payload), "pending", db.now());
+        const price = Number(payload.new_pilot_price_cents ?? payload.min_price_cents);
+        if (typeof payload.product_id === "string" && Number.isFinite(price) && price > 0)
+          db.run("INSERT INTO market_prices (product_id, price_cents, source, at) VALUES (?,?,?,?) ON CONFLICT(product_id) DO UPDATE SET price_cents=excluded.price_cents, source=excluded.source, at=excluded.at",
+            payload.product_id, price, `owner.changed ${a.event_id}`, db.now());
+        const ev = this.d.ingest("owner_changed", { agent: "lead", ...payload, text: String(payload.new_rule ?? JSON.stringify(payload)), market_event_id: a.event_id, run_id: run }, `door:${run}:${a.event_id}`);
+        return { event_id: a.event_id, status: "accepted", ack: ev ?? undefined, summary: "owner change applied; lead told" };
+      }
       const kind = ROUTES[a.kind];
       if (!kind) {
         this.notice(`door:${run}:${a.event_id}`, `The market sent a ${a.kind} event (${a.event_id}) that no agent handles yet; it was recorded and nothing was done.`);

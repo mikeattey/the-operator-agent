@@ -156,6 +156,14 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
     }
   }
 
+  if (tool === "submit_order") {
+    // R4: an order's price is the offer's, as for a quote; a product we have no price for goes to the owner as it is
+    const product = typeof args.product_id === "string" ? reg.products.get(args.product_id) : undefined;
+    const amount = Number(args.amount);
+    if (product && amount !== product.offer.pilot.price.amount && amount !== product.offer.price.amount)
+      tighten("never", priceRule, `order price ${amount} is not in ${product.id} (pilot ${product.offer.pilot.price.amount})`);
+  }
+
   if (tool === "book_call") {
     // R14: only the owner's open slots, in the future, not already taken
     const r14 = reg.rules.find(r => r.enforcement.kind === "tier" && r.enforcement.tool === "book_call")?.id ?? "R14";

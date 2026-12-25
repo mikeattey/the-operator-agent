@@ -15,6 +15,7 @@ import { WorldSync } from "./world.js";
 import { Executor } from "./executor.js";
 import { ScriptedModel, type Model } from "./model.js";
 import { LlmModel, llmConfig } from "./llm.js";
+import { marketView } from "./market.js";
 import { registrySource, type Registry } from "./registry/load.js";
 import { spendSummary } from "./spend.js";
 import { Tracer } from "./trace.js";
@@ -52,7 +53,7 @@ export function makeModel(name: string, reg?: () => Registry, env: NodeJS.Proces
 function open(o: Options, model?: Model) {
   const db = new Db(o.db);
   const tracer = new Tracer(o.traces);
-  const reg = registrySource(o.root);
+  const reg = marketView(registrySource(o.root), db); // during a market run: the world's slots and the owner's market prices
   const ex = new Executor({ db, reg, model: model ?? makeModel(o.model, reg), tracer });
   return { db, ex, tracer, reg };
 }

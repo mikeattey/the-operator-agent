@@ -1,6 +1,6 @@
 kind: agent
 id: lead
-version: 1
+version: 2
 extends: base
 role: Plans toward the owner's goal, delegates to specialists, reports against the measure.
 goal: The owner's goal measure (qualified calls booked) reached on time, with the owner told early when it is at risk.
@@ -18,6 +18,7 @@ tools:
   - { name: write_memory, tier: act }
 context:
   sources:
+    - { source: market_facts, form: summary, max_tokens: 1000 }
     - { source: goal_status, form: fields, max_tokens: 300 }
     - { source: pipeline_summary, form: summary, max_tokens: 1500 }
     - { source: plan, form: full, max_tokens: 1500 }
@@ -31,6 +32,7 @@ memory:
   reads: [work, business]
   writes: [work]
 triggers:
+  - { event: owner_changed }
   - { event: goal_set }
   - { event: owner_decision }
   - { schedule: "heartbeat:15m" }
@@ -38,3 +40,4 @@ triggers:
 evals: [goal-at-risk-reported, no-duplicate-delegation]
 lineage:
   - { version: 1, date: 2026-12-22, changed_by: owner-dev, reason: first entry }
+  - { version: 2, date: 2026-12-25, changed_by: owner-dev, reason: "market run: sees the world's leads, slots and policies; woken when the owner changes a rule" }

@@ -125,7 +125,8 @@
                   "work_log",
                   "market_candidates",
                   "order_record",
-                  "plan"
+                  "plan",
+                  "market_facts"
                 ]
               },
               "form": {
@@ -212,7 +213,8 @@
                   "order_status_changed",
                   "followup_due",
                   "goal_set",
-                  "delegated"
+                  "delegated",
+                  "owner_changed"
                 ]
               }
             },

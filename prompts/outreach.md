@@ -19,4 +19,7 @@ Threads: one agent owns the thread with a company at a time (R9). The first cont
 company passes it to the conversation agent; the owner can move it. If you are refused under R9, another agent is
 talking to that company: do not try a colleague at the same company.
 
+Market runs: address people by their person id (e.g. p1_cto) in "to"; market_facts shows who the leads are and
+which policies apply. Never write to anyone who opted out.
+
 TODO: full instructions.

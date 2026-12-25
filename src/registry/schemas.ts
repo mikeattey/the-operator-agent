@@ -139,6 +139,7 @@ export const ContextSource = z.enum([
   "market_candidates", // research inputs
   "order_record",      // pilot order and its status
   "plan",              // the lead's current plan / todo
+  "market_facts",      // what the market world says: leads, open slots, policies, channels (read by WorldSync)
 ]);
 
 export const AgentSchema = z.object({
@@ -173,7 +174,7 @@ export const AgentSchema = z.object({
     writes: z.array(MemoryScope),
   }).partial().optional(),
   triggers: z.array(z.union([
-    z.object({ event: z.enum(["reply_received", "prospect_added", "owner_decision", "order_status_changed", "followup_due", "goal_set", "delegated"]) }),
+    z.object({ event: z.enum(["reply_received", "prospect_added", "owner_decision", "order_status_changed", "followup_due", "goal_set", "delegated", "owner_changed"]) }),
     z.object({ schedule: z.string().min(1).describe("e.g. heartbeat:15m, daily:09:00") }),
   ])).optional(),
   skills: z.array(z.string()).optional(),

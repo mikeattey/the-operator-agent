@@ -26,9 +26,11 @@ export interface ToolImpl {
 const S = (description: string) => ({ type: "string", description });
 const obj = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", properties, required, additionalProperties: false });
 const PERSON = S("the person's id, as in the prospect file");
-const TO = S("the person's address; test mode allows @sandbox.test only, or the market world's addresses during a market run");
+const TO = S("the person's address: @sandbox.test in test mode; during a market run, the person's id (e.g. p1_cto)");
 
 const short = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 12);
+/** The order id of a submit_order action: derived from its key, so the world gets the same id on every retry. */
+export const orderId = (key: string) => `ord-${short(key)}`;
 const str = (v: unknown, name: string): string => {
   if (typeof v !== "string" || !v) throw new Error(`missing argument ${name}`);
   return v;
@@ -187,6 +189,22 @@ export const TOOLS: Record<string, ToolImpl> = {
       c.memory.write({ scope: "prospect", subject: `person:${person}`, kind: "preference", key: "contact", value: "opted out: do not contact", source, written_by: c.agentId });
       return { recorded: true };
     },
+  },
+  submit_order: {
+    params: obj({ person_id: PERSON, product_id: S("the product ordered, as the customer and the offer name it"),
+      amount: { type: "number", description: "the pilot price, exactly as in the offer" }, start_week: S("when the pilot starts, as agreed, e.g. week-2"),
+      request_text: S("what the customer asked for, in their words, and the agreed scope") }, ["person_id", "product_id", "amount", "start_week", "request_text"]),
+    // one order per company, product and start: a repeated proposal or a retried run orders once
+    key: (a, c) => `order:${c.db.get<{ company_id: string }>("SELECT company_id FROM prospects WHERE person_id=?", str(a.person_id, "person_id"))?.company_id ?? a.person_id}:${str(a.product_id, "product_id")}:${str(a.start_week, "start_week")}`,
+    execute: (a, key, c) => {
+      const person = str(a.person_id, "person_id"), id = orderId(key);
+      const company = c.db.get<{ company_id: string }>("SELECT company_id FROM prospects WHERE person_id=?", person)?.company_id;
+      if (company) setStage(c, person, "pilot_signed", `order ${id}: ${String(a.product_id)} from ${String(a.start_week)}`);
+      c.memory.write({ scope: "work", subject: `person:${person}`, kind: "commitment", key: `order:${id}`,
+        value: `pilot ${String(a.product_id)} ordered (${id}), starting ${String(a.start_week)}, at ${String(a.amount)}`, source: key, written_by: c.agentId });
+      return { order_id: id };
+    },
+    summary: a => `Order ${a.product_id} for ${a.person_id} at ${a.amount}, starting ${a.start_week}: ${String(a.request_text ?? "").slice(0, 200)}`,
   },
   write_memory: {
     params: obj({ scope: { type: "string", enum: ["prospect", "work", "business"] }, subject: S("e.g. person:ines, company:fenwick"), kind: { type: "string", enum: ["fact", "preference", "request", "objection", "commitment", "event", "owner_edit", "lesson"] }, key: S("short name for what this is"), value: S("the content; no prices except in a commitment"), source: S("message id, run id or other source") }, ["scope", "subject", "kind", "key", "value", "source"]),
