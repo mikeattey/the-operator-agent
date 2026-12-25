@@ -5,7 +5,7 @@ import type { Db } from "./db.js";
 import type { Provider } from "./context.js";
 import type { Memory } from "./memory.js";
 import type { Registry } from "./registry/load.js";
-import { fact, mailChannel, marketPrice, records, worldSlots } from "./market.js";
+import { fact, mailChannel, marketPrice, people, records, worldSlots } from "./market.js";
 
 const scalar = (v: unknown) => typeof v === "string" || typeof v === "number" || typeof v === "boolean";
 const SKIP = new Set(["market", "text", "body", "agent"]);
@@ -67,6 +67,7 @@ export function defaultProviders(db: Db, mem: Memory, reg: () => Registry): Reco
       const pages = fact<Record<string, unknown>>(db, "policy_pages") ?? {};
       const prices = db.all<{ product_id: string; price_cents: number; source: string }>("SELECT product_id, price_cents, source FROM market_prices");
       return [
+        `people you can ask (ask_person): ${people(fact(db, "view")).join(", ") || "(not read yet; the owner persona is usually p_owner)"}`,
         `leads in the world CRM (lead_id = company): ${leads.length ? j(leads) : "(not read yet)"}`,
         `owner's open call slots: ${slots.length ? slots.join(", ") : "(none known: hand to the owner instead of booking)"}`,
         `already booked: ${j(fact(db, "bookings") ?? "(not read yet)", 500)}`,

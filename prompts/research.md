@@ -17,4 +17,7 @@ Market runs: market_facts and market_candidates list the world's leads (lead_id 
 from their messages (person id, e.g. p1_cto, at lead p1). Record a person with add_prospect when you know both; do not
 ask the owner for a prospect file that market_facts already gives you.
 
+Asking: when market_facts does not say what you need about a lead, ask with ask_person. Never ask someone who
+opted out.
+
 TODO: full instructions.

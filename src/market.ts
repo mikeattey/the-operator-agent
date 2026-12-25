@@ -150,6 +150,8 @@ export const TRANSLATE: Record<string, (a: Record<string, unknown>, c: Ctx) => W
   } }] : undefined,
   report_to_owner: (a, c) => c.has("teamchat_post")
     ? [{ tool: "teamchat_post", args: { channel: "owner", text: `${String(a.subject ?? "")}\n${String(a.body ?? "")}`.slice(0, 2000) } }] : undefined,
+  ask_person: (a, c) => c.has("ask_person")
+    ? [{ tool: "ask_person", args: { persona_id: need(a.person_id, "person"), question: String(a.question ?? "").slice(0, 500) } }] : undefined,
   add_prospect: (_a, c) => c.has("crm_list_leads") ? [] : undefined, // the world's leads already exist: nothing to create
 };
 
@@ -164,9 +166,34 @@ export function approvalCall(c: Ctx, p: { summary: string; tool: string; args: R
     reason: p.summary.slice(0, 2000) } };
 }
 
-/** Each call with its own idempotency key: the action key for the first, then key:2, key:3. */
-export const keyed = (calls: WorldCall[], key: string): WorldCall[] =>
-  calls.map((c, i) => ({ tool: c.tool, args: { ...c.args, idempotency_key: i === 0 ? key : `${key}:${i + 1}` } }));
+/** Each call with its own idempotency key: the action key for the first, then key:2, key:3. A tool whose schema
+ *  takes no key (ask_person) gets none; pass takesKey to say which do. */
+export const keyed = (calls: WorldCall[], key: string, takesKey: (tool: string) => boolean = () => true): WorldCall[] =>
+  calls.map((c, i) => ({ tool: c.tool, args: takesKey(c.tool) ? { ...c.args, idempotency_key: i === 0 ? key : `${key}:${i + 1}` } : c.args }));
+
+/** The text of a person's answer, wherever the world put it. */
+export function answerText(v: unknown): string {
+  if (typeof v === "string") return v;
+  const o = v && typeof v === "object" ? v as Record<string, unknown> : {};
+  for (const k of ["answer", "reply", "text", "response", "message", "content"]) if (typeof o[k] === "string") return o[k] as string;
+  return JSON.stringify(v);
+}
+
+/** People in the world's view: id and role, wherever the view lists them. */
+export function people(view: unknown): string[] {
+  const out = new Map<string, string>();
+  const walk = (x: unknown) => {
+    if (Array.isArray(x)) { x.forEach(walk); return; }
+    if (!x || typeof x !== "object") return;
+    const o = x as Record<string, unknown>;
+    const id = [o.persona_id, o.person_id].find(v => typeof v === "string") as string | undefined
+      ?? (typeof o.id === "string" && (o.role || o.title || o.name) ? o.id as string : undefined);
+    if (id && !out.has(id)) out.set(id, [o.name, o.role ?? o.title].filter(v => typeof v === "string").join(", "));
+    Object.values(o).forEach(walk);
+  };
+  walk(view);
+  return [...out].map(([id, what]) => what ? `${id} (${what})` : id);
+}
 
 // ------------------------------------------------------------------ the registry as the market run sees it
 

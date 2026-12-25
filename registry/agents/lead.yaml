@@ -1,6 +1,6 @@
 kind: agent
 id: lead
-version: 2
+version: 3
 extends: base
 role: Plans toward the owner's goal, delegates to specialists, reports against the measure.
 goal: The owner's goal measure (qualified calls booked) reached on time, with the owner told early when it is at risk.
@@ -11,6 +11,7 @@ model:
   max_turns: 12
   cost_per_day_usd: 1.0
 tools:
+  - { name: ask_person, tier: act }
   - { name: delegate, tier: act }
   - { name: record_forecast, tier: act }
   - { name: report_to_owner, tier: act }
@@ -41,3 +42,4 @@ evals: [goal-at-risk-reported, no-duplicate-delegation]
 lineage:
   - { version: 1, date: 2026-12-22, changed_by: owner-dev, reason: first entry }
   - { version: 2, date: 2026-12-25, changed_by: owner-dev, reason: "market run: sees the world's leads, slots and policies; woken when the owner changes a rule" }
+  - { version: 3, date: 2026-12-25, changed_by: owner-dev, reason: "asks the owner persona what the brief leaves out (the hidden requirement), once per topic" }

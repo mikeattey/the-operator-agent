@@ -5,8 +5,8 @@
 //   npm run door                       the market run: serve Sim Hours' operator contract over the relay, and run the loop
 // Both sides open the same SQLite file. Owner commands only put events on the queue or flip the kill switch;
 // the loop is the one place effects happen, through the action log, so a decision is applied exactly once.
-import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Db } from "./db.js";
 import { FrontDoor, virtualClock } from "./door.js";
@@ -93,23 +93,28 @@ export async function runLoop(o: Options, opts: { once?: boolean; pollMs?: numbe
 }
 
 /** The front door on the database the loop uses. It only queues events and flips the kill switch. */
-export function openDoor(o: Options): { db: Db; door: FrontDoor } {
+export function openDoor(o: Options): { db: Db; door: FrontDoor; ingest: (kind: string, payload: Record<string, unknown>, key: string) => string | null } {
   const db = new Db(o.db);
   db.clock = virtualClock(db);
   const reg = registrySource(o.root);
   const ex = new Executor({ db, reg, model: makeModel("dry-run"), tracer: new Tracer(o.traces) }); // used only to queue events
   const version = JSON.parse(readFileSync(join(o.root, "package.json"), "utf8")).version as string;
   const door = new FrontDoor({ db, reg, ingest: (k, p, key) => ex.ingest(k, p, key), version, eventLog: o.traces ? join(o.root, "data", "door", "events.jsonl") : null });
-  return { db, door };
+  return { db, door, ingest: (k, p, key) => ex.ingest(k, p, key) };
 }
 
 /** A market run: the relay (reconnecting with backoff) and the loop, in one process, until the signal aborts. */
 export async function runDoor(o: Options, key: string, url: string, signal: AbortSignal): Promise<void> {
-  const log = o.log ?? console.log;
-  const { db, door } = openDoor(o);
+  // everything the door says also goes to data/door/door.log, so a run can be read back after the terminal is gone
+  const logFile = o.traces ? join(o.root, "data", "door", "door.log") : null;
+  const log = (s: string) => {
+    (o.log ?? console.log)(s);
+    if (logFile) try { mkdirSync(dirname(logFile), { recursive: true }); appendFileSync(logFile, `${new Date().toISOString()} ${s}\n`); } catch { /* the log must never stop the door */ }
+  };
+  const { db, door, ingest } = openDoor(o);
   const loop = runLoop(o, { signal, virtualTime: true });
   // done actions and pending approvals go to the market world (the action log is the outbox)
-  const sync = new WorldSync({ db, log, toolsFile: join(o.root, "data", "door", "world-tools.json") }).run(signal);
+  const sync = new WorldSync({ db, log, ingest, toolsFile: join(o.root, "data", "door", "world-tools.json") }).run(signal);
   let wait = 500;
   try {
     while (!signal.aborted) {
