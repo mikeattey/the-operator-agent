@@ -10,6 +10,7 @@ import { Executor } from "./executor.js";
 import { ScriptedModel } from "./model.js";
 import { loadRegistry } from "./registry/load.js";
 import { handleItem } from "./relay.js";
+import { openMarketRun } from "./policy.js";
 import { Tracer } from "./trace.js";
 
 const REPO = resolve(import.meta.dirname, "..");
@@ -156,4 +157,19 @@ test("mail field spellings and redaction", () => {
   assert.equal(mailToReply({ from: "ben@fenwick.test", message: { text: "hello", id: "m9" } }).message_id, "m9");
   assert.deepEqual(redact({ operator_token: TOKEN, note: `key ${TOKEN}`, nested: [{ secret: "whsec_abc" }] }),
     { operator_token: "<redacted>", note: "key <redacted>", nested: [{ secret: "<redacted>" }] });
+});
+
+test("a scenario's event ids repeat in every run: the same event_id in a new run is a new event; the earlier run is closed", () => {
+  const { db, door, events } = setup();
+  const mail = { event_id: "p1-mail", kind: "mail.received", virtual_now: "2026-12-23T09:00:00Z",
+    payload: { body: "Ready to book a call", lead_id: "p1", from_person: "p1_cto", subject: "Pilot ready" } };
+  door.call("start_session", { ...session("run-a"), virtual_now: "2026-12-22T09:00:00Z" });
+  const a = door.call("deliver", mail);
+  assert.deepEqual(door.call("deliver", mail), a, "a repeat within the run is answered once");
+  door.call("start_session", { ...session("run-b"), virtual_now: "2026-12-22T09:00:00Z" }); // the same virtual start time
+  const b = door.call("deliver", mail) as { ack: string };
+  assert.notDeepEqual(b, a, "the next run's p1-mail is handled, not answered from the earlier run");
+  assert.equal(events().filter(e => e.kind === "reply_received").length, 2);
+  assert.equal(openMarketRun(db), "run-b");
+  assert.ok(db.get<{ stopped_at: string | null }>("SELECT stopped_at FROM sessions WHERE run_id='run-a'")!.stopped_at, "run-a is closed");
 });

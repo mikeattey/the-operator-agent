@@ -14,6 +14,7 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import type { Db } from "./db.js";
 import type { Registry } from "./registry/load.js";
+import { openMarketRun } from "./policy.js";
 import { addProspect } from "./tools.js";
 import { approvalDecision, worlds } from "./world.js";
 
@@ -140,6 +141,11 @@ export class FrontDoor {
       db.run("INSERT OR IGNORE INTO sessions (run_id, client_name, goal, brief, products, deadline_at, mcp_url, expires_at, started_at) VALUES (?,?,?,?,?,?,?,?,?)",
         a.run_id, a.client_name ?? null, JSON.stringify(a.goal ?? null), JSON.stringify(a.brief ?? null), JSON.stringify(a.products ?? null),
         a.deadline_at ?? null, world.mcp_url, world.expires_at ?? null, db.now());
+      // One open run at a time: a run that ended without a stop reaching us is over once the next one starts.
+      for (const old of db.all<{ run_id: string }>("SELECT run_id FROM sessions WHERE stopped_at IS NULL AND run_id <> ?", a.run_id)) {
+        db.run("UPDATE sessions SET stopped_at=? WHERE run_id=?", db.now(), old.run_id);
+        worlds.delete(old.run_id);
+      }
       if (db.isKilled()) { // a new run is a fresh start: a stop belongs to the run it was sent to
         db.setKilled(false);
         this.notice(`session:${a.run_id}:resumed`, `New market run ${a.run_id}: the kill switch from an earlier stop was turned off.`);
@@ -152,7 +158,9 @@ export class FrontDoor {
 
   deliver(args: Record<string, unknown>) {
     const a = parse(Deliver, args);
-    return this.once("deliver", a.event_id, () => {
+    // Scenarios reuse event ids in every run (p1-mail), so an event is the same event only within one run.
+    const run = openMarketRun(this.d.db) ?? "no-run";
+    return this.once("deliver", `${run}:${a.event_id}`, () => {
       this.clock(a.virtual_now ?? undefined);
       const payload = obj(a.payload);
       this.log({ tool: "deliver", event_id: a.event_id, kind: a.kind, virtual_now: a.virtual_now, payload });
@@ -161,7 +169,7 @@ export class FrontDoor {
       if (a.kind === "approval.decided") {
         const d = approvalDecision(this.d.db, payload);
         if (!d) {
-          this.notice(`door:${a.event_id}`, `The market sent approval.decided (${a.event_id}) for an approval we did not request or could not read; nothing was done.`);
+          this.notice(`door:${run}:${a.event_id}`, `The market sent approval.decided (${a.event_id}) for an approval we did not request or could not read; nothing was done.`);
           return { event_id: a.event_id, status: "ignored", summary: "approval not recognised; recorded for the owner" };
         }
         // the same dedupe key as an owner command, so a decision made both ways is applied once
@@ -170,13 +178,13 @@ export class FrontDoor {
       }
       const kind = ROUTES[a.kind];
       if (!kind) {
-        this.notice(`door:${a.event_id}`, `The market sent a ${a.kind} event (${a.event_id}) that no agent handles yet; it was recorded and nothing was done.`);
+        this.notice(`door:${run}:${a.event_id}`, `The market sent a ${a.kind} event (${a.event_id}) that no agent handles yet; it was recorded and nothing was done.`);
         return { event_id: a.event_id, status: "ignored", summary: `no handler for ${a.kind} yet; recorded for the owner` };
       }
       const queued = kind === "reply_received" ? mailToReply(payload) : { ...payload, market_kind: a.kind };
       // a person who writes to us from the market, with their company, is a prospect: recorded so R9 can hold the thread
       if (typeof queued.person_id === "string" && typeof queued.company_id === "string") addProspect(this.d.db, queued.person_id, queued.company_id, "market");
-      const ev = this.d.ingest(kind, { ...queued, market_event_id: a.event_id }, `door:${a.event_id}`);
+      const ev = this.d.ingest(kind, { ...queued, market_event_id: a.event_id, run_id: run }, `door:${run}:${a.event_id}`);
       return { event_id: a.event_id, status: "accepted", ack: ev ?? undefined, summary: `queued as ${kind}` };
     });
   }
