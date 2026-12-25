@@ -59,7 +59,7 @@ export function threadOwner(db: Db, company: string): { agent_id: string; since:
 
 /** A Sim Hours market run opened by start_session and not stopped. Its mail is the market world's, not real mail. */
 export function openMarketRun(db: Db): string | null {
-  return db.get<{ run_id: string }>("SELECT run_id FROM sessions WHERE stopped_at IS NULL ORDER BY started_at DESC LIMIT 1")?.run_id ?? null;
+  return db.get<{ run_id: string }>("SELECT run_id FROM sessions WHERE stopped_at IS NULL ORDER BY started_at DESC, rowid DESC LIMIT 1")?.run_id ?? null;
 }
 
 function ruleParams(reg: Registry, kind: string) {

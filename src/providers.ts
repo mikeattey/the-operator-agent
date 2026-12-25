@@ -19,7 +19,7 @@ function fields(p: Record<string, unknown>): string[] {
 
 export function defaultProviders(db: Db, mem: Memory, reg: () => Registry): Record<string, Provider> {
   const session = () => db.get<{ run_id: string; client_name: string | null; goal: string | null; brief: string | null; products: string | null; deadline_at: string | null }>(
-    "SELECT run_id, client_name, goal, brief, products, deadline_at FROM sessions WHERE stopped_at IS NULL ORDER BY started_at DESC LIMIT 1");
+    "SELECT run_id, client_name, goal, brief, products, deadline_at FROM sessions WHERE stopped_at IS NULL ORDER BY started_at DESC, rowid DESC LIMIT 1");
   const pipeline = () => db.all<{ person_id: string; company_id: string | null; stage: string; reason: string | null }>(
     "SELECT person_id, company_id, stage, reason FROM pipeline ORDER BY updated_at DESC LIMIT 40");
 
