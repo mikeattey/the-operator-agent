@@ -119,7 +119,27 @@ test("status reports working while events are queued", () => {
   door.call("start_session", session("run-3"));
   const s = door.status();
   assert.equal(s.state, "working");
-  assert.equal(s.in_flight[0].kind, "goal_set");
+  assert.match(s.in_flight[0], /^ev-/);
+  assert.equal(typeof s.memory_version, "string", "the contract check refused a number here");
+});
+
+test("the contract check's placeholder call: start_session is accepted, opens no market run and queues nothing", () => {
+  const { door, events, db } = setup();
+  const args = { run_id: "check-run_id", client_name: "check-client_name", brief: "check-brief", goal: "check-goal",
+    world: "check-world", virtual_now: "2026-01-05T08:00:00+00:00", owner_brief_id: null, deadline_at: null };
+  const r = door.call("start_session", args) as { accepted: boolean };
+  assert.equal(r.accepted, true);
+  assert.deepEqual(door.call("start_session", args), r);
+  assert.equal(events().length, 0, "no goal queued, so no model is called for a check");
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) n FROM sessions WHERE stopped_at IS NULL")!.n, 0, "no open market run");
+});
+
+test("a refused call is logged with its arguments, redacted", () => {
+  const { door, eventLog } = setup();
+  assert.throws(() => door.call("deliver", { kind: "tick", token: "swanrun.v1.x.y" }));
+  const line = readFileSync(eventLog, "utf8").trim().split("\n").at(-1)!;
+  assert.match(line, /"refused":"invalid_arguments"/);
+  assert.ok(!line.includes("swanrun.v1.x.y"));
 });
 
 test("relay items: health answers describe, calls go to the door, bad input becomes an error code", () => {

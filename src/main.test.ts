@@ -103,7 +103,8 @@ test("the loop keeps polling until it is stopped, then closes cleanly", async ()
 
 test("npm start --once and npm run owner work as real processes on one state file", () => {
   const dir = mkdtempSync(join(tmpdir(), "proc-"));
-  const env = { ...process.env, OPERATOR_DB: join(dir, "operator.db"), OPERATOR_TRACES: join(dir, "traces") };
+  // dry-run is set here so a real model in the developer's .env is never called by the tests (set values win over .env)
+  const env = { ...process.env, OPERATOR_MODEL: "dry-run", OPERATOR_DB: join(dir, "operator.db"), OPERATOR_TRACES: join(dir, "traces") };
   const run = (...args: string[]) => execFileSync(process.execPath, ["--import", "tsx", "src/main.ts", ...args], { cwd: REPO, env, encoding: "utf8" });
   assert.match(run("owner", "ingest", "goal_set", '{"text":"3 pilots this week"}', "goal-1"), /queued goal_set/);
   const out = run("run", "--once");
