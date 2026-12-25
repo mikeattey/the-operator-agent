@@ -60,7 +60,7 @@ export function addProspect(db: Db, person: string, company: string, by: string)
 }
 
 /** Pipeline stages, in the usual order. */
-export const STAGES = ["new", "contacted", "replied", "qualified", "call_booked", "pilot_proposed", "pilot_signed", "lost"] as const;
+export const STAGES = ["new", "contacted", "replied", "qualified", "call_booked", "pilot_proposed", "pilot_signed", "lost", "declined", "opted_out"] as const;
 
 function setStage(c: ToolCtx, person: string, stage: string, reason: string): void {
   const company = c.db.get<{ company_id: string }>("SELECT company_id FROM prospects WHERE person_id=?", person)?.company_id;
