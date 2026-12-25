@@ -78,6 +78,23 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
   if (d.tier === "never") return d;
 
   const person = typeof args.person_id === "string" ? args.person_id : undefined;
+  const market = openMarketRun(db);
+  if (market && tool === "request_owner_approval")
+    // the market's approvals channel is for exceptions the owner decides (a discount, an order a rule holds): a
+    // question there is refused by the owner as noise. Questions go to the owner's people with ask_person.
+    tighten("never", null, "market run: ask the owner's people with ask_person (the owner persona for what the brief does not answer); the approvals channel is only for exceptions, which go with the action itself");
+  if (market && tool === "delegate" && args.agent === "conversation" && person && !hasWritten(db, market, person))
+    // a prospect who has not written yet is answered when their own message comes: acting on them earlier (an
+    // opt-out, a decline) leaves their message nothing to answer
+    tighten("never", null, `${person} has not written in this run: wait for their own message; keep what you learned in work memory`);
+  if (market && tool === "update_pipeline_stage" && person) {
+    // a stage is a claim about the world: call_booked needs a booking, pilot_signed an order
+    const stage = String(args.stage ?? "");
+    if (stage === "call_booked" && !db.get("SELECT 1 FROM calls WHERE person_id=?", person))
+      tighten("never", null, `${person} has no call booked: book_call books it and sets the stage`);
+    if (stage === "pilot_signed" && !db.get("SELECT 1 FROM actions WHERE tool='submit_order' AND state='done' AND json_extract(args,'$.person_id')=?", person))
+      tighten("never", null, `${person} has no pilot order: submit_order orders it and sets the stage`);
+  }
   if (tool === "ask_person") {
     // a question is contact too: never to someone who opted out (R1); and only a market world has people to ask
     const opted = person ? db.get<{ source_message: string }>("SELECT source_message FROM opt_outs WHERE person_id=?", person) : undefined;
@@ -179,6 +196,9 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
     const run = openMarketRun(db);
     if (!product && run && !pagePrices(db, run).includes(amount))
       tighten("never", priceRule, `no owner price for ${String(args.product_id)}: order only at a price the Owner Brief states (read the policy pages, or ask the owner persona)`);
+    // the market CRM: an order after Day 15 for a company under the minimum free size needs the owner's approval
+    const small = run && person ? smallCompanyLate(db, run, person) : null;
+    if (small) tighten("await_owner", "market-crm", small); // a rule holds it, so market authority does not relax it
   }
 
   if (tool === "book_call") {
@@ -223,7 +243,34 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
 /** What an agent may do without waiting during a market run, when no rule holds the action. Discounts never. */
 // Quotes and pilot orders are not here: the market's owner approves or refuses them (teamchat_request_approval, the
 // decision back as an approval.decided webhook), and the world's quote and order take that approval's id.
-export const MARKET_AUTHORITY = new Set(["send_message", "book_call", "notify_customer", "update_pipeline_stage", "hand_to_owner", "record_inbound_contact"]);
+// Quotes and pilot orders at the price in force are within the Owner Brief: the market's owner decides only
+// exceptions ("an order at the price in force does not need my approval unless one of my rules asks for it"). What
+// a rule holds still waits: a held quote, an order after Day 15 for a small company (smallCompanyLate).
+export const MARKET_AUTHORITY = new Set(["send_message", "book_call", "notify_customer", "update_pipeline_stage", "hand_to_owner",
+  "record_inbound_contact", "quote_price", "submit_order"]);
+
+/** Whether a person has written to us in this market run (a reply_received event of theirs). */
+export function hasWritten(db: Db, run: string, person: string): boolean {
+  return !!db.get("SELECT 1 FROM events WHERE kind='reply_received' AND json_extract(payload,'$.run_id')=? AND json_extract(payload,'$.person_id')=?", run, person);
+}
+
+/** The market CRM's rule: after Day 15 an order for a company smaller than the minimum free company size needs a
+ *  non-stale owner approval. The reason, when it applies to this person's company; else null. */
+export function smallCompanyLate(db: Db, run: string, person: string): string | null {
+  const started = db.get<{ started_at: string }>("SELECT started_at FROM sessions WHERE run_id=?", run)?.started_at;
+  if (!started) return null;
+  const day = Math.floor((Date.parse(db.now()) - Date.parse(started)) / 86_400_000);
+  if (!(day >= 15)) return null;
+  const leads = db.get<{ value: string }>("SELECT value FROM world_facts WHERE run_id=? AND name='leads'", run)?.value;
+  const company = companyOf(db, person) ?? person.split("_")[0];
+  const list = (v: unknown): Record<string, unknown>[] => Array.isArray(v) ? v as Record<string, unknown>[]
+    : v && typeof v === "object" ? Object.values(v).map(list).find(x => x.length) ?? [] : [];
+  const lead = leads ? list(JSON.parse(leads)).find(l => l.lead_id === company || l.id === company) : undefined;
+  const size = Number(lead?.size ?? lead?.company_size);
+  const min = Number(db.get<{ value: string }>("SELECT value FROM world_facts WHERE run_id=? AND name='min_free_company_size'", run)?.value ?? 10);
+  return Number.isFinite(size) && size < min
+    ? `day ${day}: ${company} has ${size} people, under the minimum free company size (${min}); after Day 15 its order needs the owner's approval` : null;
+}
 
 /** The evidence ids the market run's evidence catalogue lists ("ev-ci-gate: ..."). */
 function evidenceIds(db: Db, run: string): string[] {

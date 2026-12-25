@@ -54,7 +54,8 @@ function open(o: Options, model?: Model) {
   const db = new Db(o.db);
   const tracer = new Tracer(o.traces);
   const reg = marketView(registrySource(o.root), db); // during a market run: the world's slots and the owner's market prices
-  const ex = new Executor({ db, reg, model: model ?? makeModel(o.model, reg), tracer });
+  // a prospect's message waits up to 90 s for the market world to be read (WORLD_WAIT_MS)
+  const ex = new Executor({ db, reg, model: model ?? makeModel(o.model, reg), tracer, worldWaitMs: Number(process.env.WORLD_WAIT_MS ?? 90_000) });
   return { db, ex, tracer, reg };
 }
 

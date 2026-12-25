@@ -219,7 +219,11 @@ export class WorldSync {
     const world = worlds.get(runId);
     if (!world) { this.tellOnce(`world:${runId}:token`, `Market run ${runId}: the world token is not in memory (the operator restarted?), so nothing can be written to the world until the next start_session.`); return 0; }
     const c = await this.connection(runId, world);
-    if (Date.now() - this.factsAt >= (this.o.factsEveryMs ?? 30_000)) { this.factsAt = Date.now(); await this.refreshFacts(runId, c.conn, c.tools); }
+    if (Date.now() - this.factsAt >= (this.o.factsEveryMs ?? 30_000)) {
+      this.factsAt = Date.now();
+      await this.refreshFacts(runId, c.conn, c.tools);
+      await this.pollApprovals(runId, c.conn, c.tools);
+    }
     const started = db.get<{ started_at: string }>("SELECT started_at FROM sessions WHERE run_id=?", runId)!.started_at;
     return (await this.pushApprovals(runId, started, c.conn, c.tools)) + (await this.pushActions(runId, started, c.conn, c.tools))
       + (await this.pushOwnerChanges(runId, c.conn, c.tools));
@@ -332,6 +336,33 @@ export class WorldSync {
         mark("failed", null, (e as Error).message);
         db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", `world-approval:${r.approval_id}`,
           `Approval ${r.approval_id} could not be put to the market world (${(e as Error).message}); decide it with npm run owner.`, db.now());
+      }
+    }
+    return n;
+  }
+
+  /** The owner's decisions read back with teamchat_get_approval, for approvals still pending here: the owner can
+   *  take days, and a webhook can be lost. A decision is applied once, whichever way it arrives (the same key as
+   *  the approval.decided webhook). */
+  async pollApprovals(runId: string, conn: WorldConn, tools: WorldTool[]): Promise<number> {
+    const { db } = this.o;
+    if (!this.o.ingest || !tools.some(t => t.name === "teamchat_get_approval")) return 0;
+    const open = db.all<{ approval_id: string; world_id: string }>(
+      `SELECT r.approval_id, r.world_id FROM world_refs r JOIN approvals p USING (approval_id)
+       WHERE r.run_id=? AND r.state='sent' AND r.world_id IS NOT NULL AND p.state='pending'`, runId);
+    let n = 0;
+    for (const r of open) {
+      try {
+        const v = await callWorld(conn, "teamchat_get_approval", { approval_id: r.world_id }, { ...this.o.callOptions, attempts: 2 });
+        const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
+        const inner = (o.approval && typeof o.approval === "object" ? o.approval : o) as Record<string, unknown>;
+        const status = String(inner.decision ?? inner.status ?? "").toLowerCase();
+        const decision = /^approv/.test(status) ? "approved" : /^(reject|refus|denied|declin)/.test(status) ? "rejected" : null;
+        if (!decision) continue;
+        const note = typeof inner.note === "string" ? inner.note : "";
+        if (this.o.ingest("owner_decision", { approval_id: r.approval_id, decision, note, market_event_id: `get_approval:${r.world_id}` }, `decision:${r.approval_id}:${decision}`)) n++;
+      } catch (e) {
+        this.tellOnce(`get-approval:${r.approval_id}`, `Could not read approval ${r.world_id} (teamchat_get_approval): ${(e as Error).message}`);
       }
     }
     return n;
@@ -458,7 +489,9 @@ export class WorldSync {
       const p = JSON.parse(r.payload) as Record<string, unknown>;
       const price = Number(p.new_pilot_price_cents ?? p.min_price_cents);
       const lastSize = db.get<{ v: string }>("SELECT json_extract(payload, '$.min_free_company_size') v FROM owner_changes WHERE json_extract(payload, '$.min_free_company_size') IS NOT NULL ORDER BY at DESC LIMIT 1")?.v;
-      const size = Number(p.min_free_company_size ?? p.new_min_free_company_size ?? lastSize ?? this.minFreeSize(runId));
+      // the size the change names, else the last change's, else the policy pages', else 10: the market CRM's own
+      // rule names "companies under 10 people" (run 7: the change was skipped for want of a size, and scored 0)
+      const size = Number(p.min_free_company_size ?? p.new_min_free_company_size ?? lastSize ?? this.minFreeSize(runId) ?? 10);
       const done = (state: string, error: string | null) => db.run("UPDATE owner_changes SET state=?, error=? WHERE event_id=?", state, error, r.event_id);
       if (!Number.isFinite(price) || !Number.isFinite(size)) {
         done("skipped", "the change names no price, or the minimum free company size is unknown");
@@ -467,6 +500,7 @@ export class WorldSync {
       }
       try {
         await callWorld(conn, "crm_apply_owner_policy", { min_price_cents: price, min_free_company_size: size, idempotency_key: `owner-change:${r.event_id}` }, this.o.callOptions);
+        setFact(db, runId, "min_free_company_size", size);
         done("sent", null); n++;
       } catch (e) {
         done("failed", (e as Error).message);

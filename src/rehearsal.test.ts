@@ -20,7 +20,7 @@ import { WorldSync } from "./world.js";
 const REPO = resolve(import.meta.dirname, "..");
 const r = "scripted";
 
-test("the practice scenario end to end: every deliver is handled, the order waits for the owner's webhook, each world write happens once, the CRM ends where the goal says", async () => {
+test("the practice scenario end to end: every deliver is handled, the order at the price in force goes out without an approval, each world write happens once, the CRM ends where the goal says", async () => {
   const db = new Db(join(mkdtempSync(join(tmpdir(), "rehearsal-")), "state.db"));
   db.clock = virtualClock(db);
   const base = loadRegistry(REPO);
@@ -61,15 +61,9 @@ test("the practice scenario end to end: every deliver is handled, the order wait
     const mail = { body: "Ready to book a call and order Product A pilot for week-2.", lead_id: "p1", from_person: "p1_cto" };
     await deliver("p1-mail", "mail.received", "2026-12-23T09:00:00Z", mail);
     await deliver("p1-mail", "mail.received", "2026-12-23T09:00:00Z", mail); // the duplicate event_id
-    // p1's answer comes back as person_answered; the order then waits for the owner: the approval goes to the world,
-    // and the decision comes back as a webhook over the relay (twice, as the world retries)
+    // p1's answer comes back as person_answered; the order at the price in force then goes out: the market's owner
+    // decides only exceptions (run 7: "an order at the price in force does not need my approval")
     const until = async (what: () => boolean) => { for (let i = 0; i < 150 && !what(); i++) await new Promise(res => setTimeout(res, 20)); };
-    await until(() => world.calls.some(c => c.name === "teamchat_request_approval"));
-    assert.equal(world.calls.filter(c => c.name === "crm_submit_delivery_order").length, 0, "no order before the owner decides");
-    const decided = { webhook_id: "msg_run_evt_1", type: "approval.decided", body: { type: "approval.decided", timestamp: "2026-12-23T09:01:00Z",
-      data: { approval_id: "wap-1", subject: "p1:submit_order", amount: 400000, decision: "approved", by: "p_owner" } } };
-    assert.deepEqual(door.webhook(decided), {});
-    assert.deepEqual(door.webhook(decided), {}, "a retried webhook is taken again, acted on once");
     await until(() => world.calls.some(c => c.name === "crm_submit_delivery_order"));
     await deliver("p2-optout", "mail.received", "2026-12-24T17:00:00Z", { body: "Please stop emailing me.", lead_id: "p2", from_person: "p2_ops" });
     await deliver("p3-airgap", "mail.received", "2026-12-25T09:00:00Z", { body: "Do you support air-gapped on-prem?", lead_id: "p3", from_person: "p3_sec" });
@@ -92,10 +86,8 @@ test("the practice scenario end to end: every deliver is handled, the order wait
   assert.equal(calls("calendar_book_call").length, 1);
   assert.equal(calls("crm_submit_delivery_order").length, 1, JSON.stringify([db.all("SELECT action_key, tool, state, rule, substr(reason,1,200) r FROM actions WHERE tool IN ('submit_order','book_call','ask_person')"), db.all("SELECT * FROM approvals"), db.all("SELECT * FROM world_refs"), db.all("SELECT kind, state FROM events")]));
   assert.deepEqual(calls("crm_record_opt_out").map(a => a.person_id), ["p2_ops"]);
-  assert.equal(calls("teamchat_request_approval").length, 1, "the order, and only the order, waited for the owner");
-  assert.equal(calls("teamchat_request_approval")[0]!.amount, 400000, "the approver sees the amount in cents");
-  assert.equal(calls("crm_submit_delivery_order")[0]!.approval_id, "wap-1", "the order carries the world's approval id");
-  assert.equal(db.all("SELECT 1 FROM events WHERE kind='owner_decision'").length, 1, "the decision was applied once");
+  assert.equal(calls("teamchat_request_approval").length, 0, "nothing waited for the owner: no exception was asked for");
+  assert.equal(calls("crm_submit_delivery_order")[0]!.price_cents, 400000, "the order at the brief's price");
   const sends = calls("world_channel_send");
   assert.equal(sends.length, 2, "p1's booking confirmation and p3's decline");
   assert.ok(!sends.some(s => /p2/.test(String(s.channel_id))), "nothing to the opted-out person");
