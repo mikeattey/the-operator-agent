@@ -89,7 +89,7 @@ test("context sources over the agent's budget are refused", () => {
 test("an unknown tool and an unknown field are refused", () => {
   const problems = loadWith(r => {
     sub(r, "registry/agents/research.yaml", "{ name: search_market, tier: act }", "{ name: wire_money, tier: act }");
-    sub(r, "registry/agents/lead.yaml", "version: 6\n", "version: 6\nsecret_mode: true\n");
+    sub(r, "registry/agents/lead.yaml", "version: 7\n", "version: 7\nsecret_mode: true\n");
   });
   assert.ok(problems.some(p => /unknown tool wire_money/.test(p)), problems.join("\n"));
   assert.ok(problems.some(p => /lead.yaml/.test(p)), problems.join("\n"));

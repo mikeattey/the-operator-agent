@@ -182,3 +182,16 @@ test("a world tool with no idempotency key is called once: after a failure the o
   assert.equal(db.get<{ state: string }>("SELECT state FROM world_sync")!.state, "failed");
   assert.match(notices().at(-1)!.text, /takes no idempotency key, so it was not retried: it may or may not have happened/);
 });
+
+test("a service fault's answer is an error, retried with the same key: bare, or inside the world's wrapper", async () => {
+  const { callWorld: call, unwrap: un } = await import("./world.js");
+  assert.equal(un({ error: "service_unavailable", status: 503 }).error, "service_unavailable (503)");
+  assert.equal(un({ ok: true, data: { status: "ok", response: { error: "internal_error", status: 500 } }, error: null }).error, "internal_error (500)");
+  assert.deepEqual(un({ ok: true, data: { status: "ok", response: { error: null, status: "sent" } }, error: null }), { value: { error: null, status: "sent" } });
+  let n = 0;
+  const conn = { listTools: async () => [], close: async () => {}, callTool: async (_name: string, args: Record<string, unknown>) => {
+    n++; const v = n < 3 ? { error: "service_unavailable", status: 503 } : { ok: true, data: { status: "ok", response: { sent: args.idempotency_key } }, error: null };
+    return { content: [{ type: "text", text: JSON.stringify(v) }] }; } };
+  assert.deepEqual(await call(conn as never, "world_channel_send", { idempotency_key: "k1" }, { baseMs: 0, sleep: async () => {} }), { sent: "k1" });
+  assert.equal(n, 3, "retried through the outage");
+});
