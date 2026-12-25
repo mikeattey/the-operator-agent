@@ -26,7 +26,7 @@ export interface ToolImpl {
 const S = (description: string) => ({ type: "string", description });
 const obj = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", properties, required, additionalProperties: false });
 const PERSON = S("the person's id, as in the prospect file");
-const TO = S("the person's address; test mode allows @sandbox.test only");
+const TO = S("the person's address; test mode allows @sandbox.test only, or the market world's addresses during a market run");
 
 const short = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 12);
 const str = (v: unknown, name: string): string => {

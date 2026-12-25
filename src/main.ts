@@ -2,12 +2,16 @@
 //   npm start                          run the loop: take events off the queue, run agents, perform what is allowed
 //   npm start -- --once                process what is queued, then exit
 //   npm run owner -- <command> ...     the owner's side, from another terminal (see USAGE)
+//   npm run door                       the market run: serve Sim Hours' operator contract over the relay, and run the loop
 // Both sides open the same SQLite file. Owner commands only put events on the queue or flip the kill switch;
 // the loop is the one place effects happen, through the action log, so a decision is applied exactly once.
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Db } from "./db.js";
+import { FrontDoor, virtualClock } from "./door.js";
+import { DEFAULT_RELAY_URL, runRelay } from "./relay.js";
+import { WorldSync } from "./world.js";
 import { Executor } from "./executor.js";
 import { ScriptedModel, type Model } from "./model.js";
 import { LlmModel, llmConfig } from "./llm.js";
@@ -60,9 +64,10 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>(res => {
 
 /** Run the loop until the signal aborts (or, with once, until the queue is empty). Work claimed by a run that
  *  died goes back on the queue first. Stopping waits for the current event: every step is checkpointed anyway. */
-export async function runLoop(o: Options, opts: { once?: boolean; pollMs?: number; signal?: AbortSignal; model?: Model; concurrency?: number } = {}): Promise<number> {
+export async function runLoop(o: Options, opts: { once?: boolean; pollMs?: number; signal?: AbortSignal; model?: Model; concurrency?: number; virtualTime?: boolean } = {}): Promise<number> {
   const log = o.log ?? console.log;
   const { db, ex } = open(o, opts.model);
+  if (opts.virtualTime) db.clock = virtualClock(db); // market runs: time is the market's virtual clock
   ex.concurrency = Math.max(1, opts.concurrency ?? Number(process.env.OPERATOR_CONCURRENCY ?? 4)); // companies at once
   let processed = 0;
   try {
@@ -84,6 +89,40 @@ export async function runLoop(o: Options, opts: { once?: boolean; pollMs?: numbe
     db.close();
   }
   return processed;
+}
+
+/** The front door on the database the loop uses. It only queues events and flips the kill switch. */
+export function openDoor(o: Options): { db: Db; door: FrontDoor } {
+  const db = new Db(o.db);
+  db.clock = virtualClock(db);
+  const reg = registrySource(o.root);
+  const ex = new Executor({ db, reg, model: makeModel("dry-run"), tracer: new Tracer(o.traces) }); // used only to queue events
+  const version = JSON.parse(readFileSync(join(o.root, "package.json"), "utf8")).version as string;
+  const door = new FrontDoor({ db, reg, ingest: (k, p, key) => ex.ingest(k, p, key), version, eventLog: o.traces ? join(o.root, "data", "door", "events.jsonl") : null });
+  return { db, door };
+}
+
+/** A market run: the relay (reconnecting with backoff) and the loop, in one process, until the signal aborts. */
+export async function runDoor(o: Options, key: string, url: string, signal: AbortSignal): Promise<void> {
+  const log = o.log ?? console.log;
+  const { db, door } = openDoor(o);
+  const loop = runLoop(o, { signal, virtualTime: true });
+  // done actions and pending approvals go to the market world (the action log is the outbox)
+  const sync = new WorldSync({ db, log, toolsFile: join(o.root, "data", "door", "world-tools.json") }).run(signal);
+  let wait = 500;
+  try {
+    while (!signal.aborted) {
+      try { await runRelay({ url, key, db, door, signal, log }); wait = 500; }
+      catch (e) {
+        log(`relay dropped: ${e instanceof Error ? e.message : String(e)}; reconnecting in ${wait} ms`);
+        await sleep(wait, signal);
+        wait = Math.min(wait * 2, 15_000);
+      }
+    }
+  } finally {
+    await Promise.all([loop, sync]);
+    db.close();
+  }
 }
 
 function statusLine(db: Db): string {
@@ -185,6 +224,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const r = ownerCommand(rest, o);
     (r.code ? console.error : console.log)(r.out);
     process.exitCode = r.code;
+  } else if (mode === "door") {
+    const key = process.env.SIMHOURS_RELAY_KEY;
+    if (!key) { console.error("Set SIMHOURS_RELAY_KEY in .env: the relay key shown once when the operator endpoint is registered"); process.exit(1); }
+    const ac = new AbortController();
+    for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => { console.log(`\n${sig}: stopping`); ac.abort(); });
+    runDoor(o, key, process.env.SIMHOURS_RELAY_URL ?? DEFAULT_RELAY_URL, ac.signal)
+      .catch(e => { console.error(e instanceof Error ? e.message : e); process.exitCode = 1; });
   } else {
     const ac = new AbortController();
     for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => { console.log(`\n${sig}: stopping after the current event`); ac.abort(); });

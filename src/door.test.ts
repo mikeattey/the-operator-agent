@@ -1,0 +1,139 @@
+// The market's front door (operator contract v1) and its relay handling.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Db } from "./db.js";
+import { FrontDoor, mailToReply, redact, virtualClock, worlds } from "./door.js";
+import { Executor } from "./executor.js";
+import { ScriptedModel } from "./model.js";
+import { loadRegistry } from "./registry/load.js";
+import { handleItem } from "./relay.js";
+import { Tracer } from "./trace.js";
+
+const REPO = resolve(import.meta.dirname, "..");
+const TOKEN = "swanrun.v1.abc.secret-token-value";
+
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), "door-"));
+  const db = new Db(join(dir, "state.db"));
+  db.clock = virtualClock(db);
+  const reg = loadRegistry(REPO);
+  const ex = new Executor({ db, reg, model: new ScriptedModel(() => []), tracer: new Tracer(null) });
+  const eventLog = join(dir, "events.jsonl");
+  const door = new FrontDoor({ db, reg: () => reg, ingest: (k, p, key) => ex.ingest(k, p, key), version: "0.1.0", eventLog });
+  const events = () => db.all<{ kind: string; payload: string; dedupe_key: string }>("SELECT kind, payload, dedupe_key FROM events ORDER BY received_at, rowid");
+  return { db, door, ex, events, eventLog, dir };
+}
+const session = (run_id = "run-1") => ({
+  run_id, client_name: "Acme", brief: "sell the delivery harness", goal: { text: "3 qualified calls", measure: "calls_booked" },
+  world: { mcp_url: "https://world.example/mcp", operator_token: TOKEN, expires_at: "2026-12-26T00:00:00Z" },
+  virtual_now: "2026-12-14T08:00:00Z",
+});
+
+test("describe answers the exact contract strings the health check requires", () => {
+  const { door } = setup();
+  const d = door.describe();
+  assert.equal(d.contract, "operator");
+  assert.equal(d.contract_version, "1");
+  assert.ok(d.name && d.version);
+  assert.ok(d.products.includes("delivery-harness"));
+});
+
+test("start_session opens the run once: a repeat returns the first answer and queues nothing new", () => {
+  const { door, events, db } = setup();
+  const first = door.call("start_session", session());
+  assert.deepEqual(first, { accepted: true, message: "session run-1 open; goal queued for the lead agent" });
+  assert.deepEqual(door.call("start_session", session()), first);
+  const goal = events().filter(e => e.kind === "goal_set");
+  assert.equal(goal.length, 1);
+  assert.equal(JSON.parse(goal[0].payload).agent, "lead");
+  assert.equal(db.now(), "2026-12-14T08:00:00.000Z", "the loop's clock follows the market's virtual time");
+});
+
+test("the world token is kept in memory only: never in the database or the event log", () => {
+  const { door, db, eventLog, dir } = setup();
+  door.call("start_session", session("run-tok"));
+  assert.equal(worlds.get("run-tok")?.operator_token, TOKEN);
+  const dump = JSON.stringify(db.all("SELECT * FROM sessions")) + JSON.stringify(db.all("SELECT * FROM door_answers")) + JSON.stringify(db.all("SELECT * FROM events"));
+  assert.ok(!dump.includes("secret-token-value"));
+  assert.ok(!readFileSync(eventLog, "utf8").includes("secret-token-value"));
+  assert.ok(!readFileSync(join(dir, "state.db")).toString("latin1").includes("secret-token-value"));
+});
+
+test("deliver: a received mail is queued once as a reply; a repeat with the same event_id returns the first answer", () => {
+  const { door, events } = setup();
+  const ev = { event_id: "e-1", kind: "mail.received", virtual_now: "2026-12-14T09:00:00Z",
+    payload: { from: { person_id: "maya", company_id: "fenwick" }, text: "Can we talk Thursday?", message_id: "m-1" } };
+  const first = door.call("deliver", ev) as { status: string };
+  assert.equal(first.status, "accepted");
+  assert.deepEqual(door.call("deliver", ev), first);
+  const replies = events().filter(e => e.kind === "reply_received");
+  assert.equal(replies.length, 1);
+  const p = JSON.parse(replies[0].payload);
+  assert.equal(p.person_id, "maya");
+  assert.equal(p.company_id, "fenwick");
+  assert.equal(p.text, "Can we talk Thursday?");
+  assert.equal(p.market_event_id, "e-1");
+});
+
+test("deliver: an event kind no agent handles is recorded, told to the owner and answered ignored", () => {
+  const { door, events, db } = setup();
+  const r = door.call("deliver", { event_id: "e-2", kind: "owner.changed", payload: { field: "open_slots" } }) as { status: string };
+  assert.equal(r.status, "ignored");
+  assert.equal(events().length, 0);
+  assert.match(db.get<{ text: string }>("SELECT text FROM owner_notices ORDER BY notice_id DESC")!.text, /owner\.changed .* no agent handles yet/);
+});
+
+test("deliver: a tick moves the clock and queues nothing", () => {
+  const { door, events, db } = setup();
+  assert.equal((door.call("deliver", { event_id: "t-1", kind: "tick", virtual_now: "2026-12-15T10:00:00Z", payload: {} }) as { status: string }).status, "handled");
+  assert.equal(events().length, 0);
+  assert.equal(db.now(), "2026-12-15T10:00:00.000Z");
+});
+
+test("stop turns the kill switch on, counts open actions, and is idempotent; later deliveries do nothing", () => {
+  const { door, db, events } = setup();
+  assert.equal(door.status().state, "idle");
+  const first = door.call("stop", { stop_id: "s-1", reason: "owner stop" });
+  assert.deepEqual(first, { stopped: true, open_actions: 0 });
+  assert.deepEqual(door.call("stop", { stop_id: "s-1", reason: "owner stop" }), first);
+  assert.equal(db.isKilled(), true);
+  assert.equal(door.status().state, "stopped");
+  const r = door.call("deliver", { event_id: "e-3", kind: "mail.received", payload: { from: "x@y.z", text: "hi" } }) as { status: string };
+  assert.equal(r.status, "ignored");
+  assert.equal(events().length, 0);
+});
+
+test("a new session after a stop starts fresh: the kill switch goes off and the owner is told", () => {
+  const { door, db } = setup();
+  door.call("stop", { stop_id: "s-old" });
+  door.call("start_session", session("run-2"));
+  assert.equal(db.isKilled(), false);
+  assert.match(db.get<{ text: string }>("SELECT text FROM owner_notices WHERE action_key='session:run-2:resumed'")!.text, /kill switch .* turned off/);
+});
+
+test("status reports working while events are queued", () => {
+  const { door } = setup();
+  door.call("start_session", session("run-3"));
+  const s = door.status();
+  assert.equal(s.state, "working");
+  assert.equal(s.in_flight[0].kind, "goal_set");
+});
+
+test("relay items: health answers describe, calls go to the door, bad input becomes an error code", () => {
+  const { door } = setup();
+  assert.deepEqual(handleItem(door, { message_id: "h", kind: "health" }), { output: door.describe() });
+  assert.deepEqual(handleItem(door, { message_id: "c", kind: "call", tool: "status", args: {} }), { output: door.status() });
+  assert.deepEqual(handleItem(door, { message_id: "x", kind: "call", tool: "deliver", args: { kind: "tick" } }), { error: { code: "invalid_arguments" } });
+  assert.deepEqual(handleItem(door, { message_id: "y", kind: "call", tool: "nope" }), { error: { code: "unknown_tool" } });
+  assert.deepEqual(handleItem(door, { message_id: "z", kind: "webhook" }), { error: { code: "unsupported_kind" } });
+});
+
+test("mail field spellings and redaction", () => {
+  assert.equal(mailToReply({ person_id: "ines", body: "stop emailing me" }).text, "stop emailing me");
+  assert.equal(mailToReply({ from: "ben@fenwick.test", message: { text: "hello", id: "m9" } }).message_id, "m9");
+  assert.deepEqual(redact({ operator_token: TOKEN, note: `key ${TOKEN}`, nested: [{ secret: "whsec_abc" }] }),
+    { operator_token: "<redacted>", note: "key <redacted>", nested: [{ secret: "<redacted>" }] });
+});

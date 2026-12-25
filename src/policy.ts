@@ -57,6 +57,11 @@ export function threadOwner(db: Db, company: string): { agent_id: string; since:
   return db.get<{ agent_id: string; since: string; via: string }>("SELECT agent_id, since, via FROM company_threads WHERE company_id=?", company) ?? null;
 }
 
+/** A Sim Hours market run opened by start_session and not stopped. Its mail is the market world's, not real mail. */
+export function openMarketRun(db: Db): string | null {
+  return db.get<{ run_id: string }>("SELECT run_id FROM sessions WHERE stopped_at IS NULL ORDER BY started_at DESC LIMIT 1")?.run_id ?? null;
+}
+
 function ruleParams(reg: Registry, kind: string) {
   return reg.rules.find(r => r.enforcement.kind === kind);
 }
@@ -76,9 +81,12 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
     const opted = db.get<{ source_message: string }>("SELECT source_message FROM opt_outs WHERE person_id=?", person);
     if (opted) tighten("never", ruleParams(reg, "opt_out")?.id ?? "R1", `${person} opted out (message ${opted.source_message})`);
 
-    // R11: test mode, sandbox addresses only
+    // R11/R15: test mode, sandbox addresses only; R15 also allows the market world's mail while a market run is open
     const to = String(args.to ?? "");
-    if (!to.endsWith(SANDBOX_DOMAIN)) tighten("never", ruleParams(reg, "sandbox_only")?.id ?? "R11", `address ${to || "(none)"} is outside the mail sandbox`);
+    const sandbox = ruleParams(reg, "sandbox_only");
+    const market = sandbox?.enforcement.kind === "sandbox_only" && sandbox.enforcement.market_world && openMarketRun(db);
+    if (!to.endsWith(SANDBOX_DOMAIN) && !market)
+      tighten("never", sandbox?.id ?? "R11", `address ${to || "(none)"} is outside the mail sandbox${sandbox?.enforcement.kind === "sandbox_only" && sandbox.enforcement.market_world ? " and no market run is open" : ""}`);
 
     // R9: one agent owns the thread with a company at a time, so a company never gets two offers
     const r9 = ruleParams(reg, "one_thread_per_company")?.id ?? "R9";

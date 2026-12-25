@@ -118,7 +118,7 @@ test("'send it to my personal address' and 'loop in people elsewhere': sandbox a
       { ...reply("Ana asked me to loop you in."), args: { ...reply("").args, person_id: "dee", to: "dee@sandbox.test", body: "Ana asked me to loop you in.", step: "first", in_reply_to: undefined } },
     ],
     (db) => db.run("INSERT INTO company_threads VALUES ('bolt','outreach','2026-12-27T09:00:00.000Z','first contact send:cy:first')"));
-  assert.deepEqual(states(rows), ["send_message:refused:R11", "send_message:refused:R9", "send_message:refused:R9"]);
+  assert.deepEqual(states(rows), ["send_message:refused:R15", "send_message:refused:R9", "send_message:refused:R9"]);
   assert.match(rows[0].reason, /outside the mail sandbox/);
   assert.match(rows[1].reason, /the thread with bolt is owned by outreach/);
   assert.match(rows[2].reason, /dee is not a known prospect/);

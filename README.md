@@ -16,6 +16,7 @@ Work in progress. Full README, OFFER.md, RULES.md, ARCHITECTURE.md and the rest 
     npm start -- --once      # process what is queued, then exit
     npm run owner -- help    # the owner's side, from another terminal: pending, approve, reject,
                              # honour, notices, kill on|off, assign, ingest, status
+    npm run door             # a market run: serve Sim Hours' operator contract over the relay, and run the loop
 
 Both sides share `data/operator.db` (git-ignored); traces go to `data/traces/`. Owner commands only queue
 events or flip the kill switch: the loop is the one place effects happen. Settings come from the environment:
@@ -27,6 +28,23 @@ calls a real model through any OpenAI-compatible API (OpenRouter by default; `LL
 call per agent turn, with the agent's tools offered as function calls. Copy `.env.example` to `.env` (git-ignored)
 and set `LLM_API_KEY`; `LLM_MODEL` puts every agent on one model, otherwise each agent's registry entry names it.
 Every proposal still goes through the policy check; cost and tokens of each call are in the trace.
+
+## Market runs (Sim Hours operator contract v1)
+
+`npm run door` connects out to Sim Hours' relay with `SIMHOURS_RELAY_KEY` (no public URL needed) and answers the
+contract's five tools from `src/door.ts`: `describe` (health), `start_session`, `deliver`, `status` and `stop`.
+The door only queues events and flips the kill switch; the loop in the same process does the work, on the market's
+virtual clock. Each answer is stored by tool and key, so a retried call gets the first answer and nothing happens
+twice. `stop` turns the kill switch on. The world token stays in memory, never on disk. Raw events go, redacted, to
+`data/door/events.jsonl`. Event kinds with no handler yet are answered `ignored` and told to the owner.
+
+The world (`src/world.ts`): at the first sync after `start_session`, the world's `tools/list` is read and saved to
+`data/door/world-tools.json` (no token). Our tools are bound to the world's by name (mail, calendar, pipeline,
+delivery, approvals) and each argument by name from the world's schema. The action log is the outbox: each done
+action is pushed once, with its action key as the world's `idempotency_key`, retried with backoff, and the owner is
+told after the last failure. Pending approvals go to the world's approvals tool; `approval.decided` comes back as the
+owner's decision. Nothing is written while the kill switch is on. R15 (replacing R11) allows the market world's
+mail only while a market run is open.
 
 ## Branches
 

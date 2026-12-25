@@ -227,7 +227,7 @@ export const RuleSchema = z.object({
     z.object({ kind: z.literal("evidence_required") }),
     z.object({ kind: z.literal("one_thread_per_company") }),
     z.object({ kind: z.literal("untrusted_input") }),
-    z.object({ kind: z.literal("sandbox_only") }),
+    z.object({ kind: z.literal("sandbox_only"), market_world: z.boolean().default(false).describe("also allow the Sim Hours market world's mail while a market run is open") }),
     z.object({ kind: z.literal("spend_cap"), urgent_allowance_pct: z.number().min(0).max(100).default(25).describe("how far past the cap urgent work (a person's reply) may go, in percent") }),
     z.object({ kind: z.literal("capacity") }),
     z.object({ kind: z.literal("prompt_only"), note: z.string() }),
