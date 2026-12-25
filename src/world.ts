@@ -116,13 +116,23 @@ export function buildArgs(tool: WorldTool, s: Source): Record<string, unknown> {
 // ------------------------------------------------------------------ calling
 
 export class WorldToolError extends Error { constructor(message: string, readonly transient: boolean) { super(message); } }
-const TRANSIENT = /\b(429|50[234])\b|unavailable|timed? ?out|timeout|temporar|rate.?limit|overloaded|ECONNRESET|ECONNREFUSED|fetch failed|socket/i;
+const TRANSIENT = /\b(429|50[0234])\b|unavailable|internal_error|timed? ?out|timeout|temporar|rate.?limit|overloaded|ECONNRESET|ECONNREFUSED|fetch failed|socket/i;
+
+/** A service fault's answer ({"error": "service_unavailable", "status": 503}, Sim Hours tool faults), bare or inside
+ *  the wrapper's response: an error, not a value, so the call is retried with the same key. */
+function faultOf(v: unknown): string | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const o = v as Record<string, unknown>;
+  return typeof o.error === "string" && typeof o.status === "number" && o.status >= 400 ? `${o.error} (${o.status})` : undefined;
+}
 
 /** The market world wraps every answer: {ok, data: {status, response}, error}. The value inside, or the refusal
  *  it carries (an ok:true wrapper can still hold status "error", e.g. channel_unknown). Other shapes pass as they are. */
 export function unwrap(v: unknown): { value: unknown; error?: string } {
   if (!v || typeof v !== "object" || Array.isArray(v)) return { value: v };
   const o = v as Record<string, unknown>;
+  const bare = faultOf(o);
+  if (bare) return { value: v, error: bare };
   if (!("ok" in o) || !("data" in o)) return { value: v };
   if (o.ok === false || (o.error !== null && o.error !== undefined)) return { value: v, error: typeof o.error === "string" ? o.error : JSON.stringify(o.error ?? o) };
   const d = o.data;
@@ -132,6 +142,8 @@ export function unwrap(v: unknown): { value: unknown; error?: string } {
       const resp = data.response as Record<string, unknown> | undefined;
       return { value: d, error: String(resp?.error ?? resp?.message ?? JSON.stringify(resp ?? data)) };
     }
+    const inner = faultOf(data.response);
+    if (inner) return { value: d, error: inner };
     if ("response" in data) return { value: data.response };
   }
   return { value: d };
