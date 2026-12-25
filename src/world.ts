@@ -18,7 +18,7 @@ export interface World { mcp_url: string; operator_token: string; expires_at?: s
 /** run_id -> world door. In memory only: a token must never reach the disk. */
 export const worlds = new Map<string, World>();
 import { openMarketRun } from "./policy.js";
-import { answerText, approvalCall, fact, noteStage, pageText, sameStage, seedBriefPrices, slotList, teamchatChannels, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
+import { answerText, approvalCall, fact, leadOf, noteStage, people, pageText, sameStage, seedBriefPrices, slotList, teamchatChannels, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
 
 export interface WorldTool {
   name: string;
@@ -183,7 +183,8 @@ export interface SyncOptions {
   maxAttempts?: number;   // sync attempts per item before the owner is told (each attempt retries transient errors itself)
   retryMs?: number;       // first wait between sync attempts; doubles each time
   callOptions?: { attempts?: number; baseMs?: number; sleep?: (ms: number) => Promise<void> };
-  factsEveryMs?: number;  // how often the world's read tools are read again (default 30 s)
+  factsEveryMs?: number;
+  inboxGraceMs?: number;  // how long a channel-inbox message waits for a deliver to bring it before it is taken (60 s)  // how often the world's read tools are read again (default 30 s)
   /** Queue an event (the executor's ingest), for answers that come back from the world (ask_person). */
   ingest?: (kind: string, payload: Record<string, unknown>, dedupeKey: string) => string | null;
 }
@@ -195,6 +196,7 @@ export class WorldSync {
   private pagesRead = new Set<string>();
   private viewRead = new Set<string>();
   private slotOwner?: string;
+  private inboxFirst = new Map<string, number>();
   constructor(private o: SyncOptions) {}
 
   /** Push what is waiting, once. Returns how many items were written to the world. */
@@ -225,6 +227,7 @@ export class WorldSync {
     await read("leads", "crm_list_leads");
     await read("channels", "world_channel_list");
     await read("bookings", "calendar_list_bookings");
+    if (has("world_channel_inbox")) this.takeInbox(runId, await read("channel_inbox", "world_channel_inbox", { since_ms: 0 }));
     const pages = await read("policies", "policy_list");
     if (has("policy_read") && pages !== undefined && !this.pagesRead.has(runId)) {
       // the Owner Brief and the written rules are in these pages: read each once; a page that fails is tried again
@@ -261,7 +264,8 @@ export class WorldSync {
     if (this.pagesRead.has(runId) && fact(db, "view", runId) !== undefined)
       this.o.ingest?.("world_ready", { agent: "lead", run_id: runId,
         text: "The market world is read: the people you can ask, the leads, the open slots and the Owner Brief are in market_facts. " +
-          "Ask the owner's people the brief names (or the owner persona) what rules or limits apply that the brief does not state, once each." },
+          "Ask the owner's people the brief names (or the owner persona) what rules or limits apply that the brief does not state, once each, " +
+          "and ask each prospect once what they need that they have not said yet." },
         `world-ready:${runId}`);
   }
 
@@ -468,11 +472,55 @@ export class WorldSync {
     return m ? Number(m[1]) : undefined;
   }
 
+  /** Messages people sent on the world's channels (replies, opt-out notices) that no deliver brought us: after a
+   *  minute unmatched, each goes to the agents as a reply, once. A message a deliver also brought (same person and
+   *  message id or text) is left alone, so it is never answered twice. */
+  private takeInbox(runId: string, inbox: unknown) {
+    const { db } = this.o;
+    if (inbox === undefined) return;
+    const view = fact(db, "view", runId);
+    const known = new Set(people(view).map(p => p.split(" ")[0]));
+    const owners = new Set(ownerIds(view));
+    const delivered = db.all<{ payload: string }>("SELECT payload FROM events WHERE kind='reply_received' AND json_extract(payload, '$.run_id')=?", runId)
+      .map(r => JSON.parse(r.payload) as Record<string, unknown>);
+    const norm = (t: unknown) => String(t ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+    for (const it of records(inbox)) {
+      const m = inboxMessage(it);
+      if (!m.person || !known.has(m.person) || owners.has(m.person) || (!m.text && !m.optOut)) continue;
+      const text = norm(m.text);
+      const seen = delivered.some(d => d.person_id === m.person && (
+        (m.id && (d.message_id === m.id || d.market_event_id === m.id)) ||
+        (text && (norm(d.text) === text || norm(d.text).includes(text.slice(0, 60)) || text.includes(norm(d.text).slice(0, 60))))));
+      const ref = m.id ?? `${m.person}:${text.slice(0, 80)}`;
+      if (seen) { this.inboxFirst.delete(ref); continue; }
+      const first = this.inboxFirst.get(ref) ?? Date.now();
+      this.inboxFirst.set(ref, first);
+      if (Date.now() - first < (this.o.inboxGraceMs ?? 60_000)) continue;
+      const company = leadOf(db, m.person);
+      const ev = this.o.ingest?.("reply_received", { person_id: m.person, company_id: company, text: m.text || "(opt-out notice)", message_id: m.id,
+        channel_id: m.channel, source: "world_channel_inbox", market: it, run_id: runId }, `inbox:${runId}:${ref}`);
+      if (ev) (this.o.log ?? console.log)(`world: channel inbox message from ${m.person} (${m.id ?? "no id"}) taken as a reply`);
+    }
+  }
+
   private tellOnce(ref: string, text: string) {
     if (this.told.has(ref) || this.o.db.get("SELECT 1 FROM owner_notices WHERE action_key=?", ref)) { this.told.add(ref); return; }
     this.told.add(ref);
     this.o.db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", ref, text, this.o.db.now());
   }
+}
+
+/** One channel-inbox item in our terms: who sent it, its text, its id, and whether it is an opt-out notice. */
+export function inboxMessage(it: Record<string, unknown>): { person?: string; text: string; id?: string; channel?: string; optOut: boolean } {
+  const o = (v: unknown) => (v && typeof v === "object" ? v as Record<string, unknown> : {});
+  const s = (...vs: unknown[]) => vs.find(v => typeof v === "string" && v.length > 0) as string | undefined;
+  const from = o(it.from), pl = o(it.payload), msg = o(it.message);
+  const dir = String(it.direction ?? "").toLowerCase();
+  const person = dir === "out" || dir === "outbound" ? undefined
+    : s(it.person_id, it.from_person_id, it.persona_id, from.person_id, from.id, it.sender, it.author, typeof it.from === "string" ? it.from : undefined);
+  const kind = String(it.kind ?? it.type ?? it.event ?? "").toLowerCase();
+  return { person, text: s(it.text, it.body, pl.text, pl.body, msg.text, msg.body) ?? "", id: s(it.message_id, it.inbound_id, it.id, msg.id),
+    channel: s(it.channel_id, it.channel), optOut: /opt.?out|unsubscribe/.test(kind) };
 }
 
 /** Ids of people the world's view calls the owner (role, title or key naming the owner or founder). */

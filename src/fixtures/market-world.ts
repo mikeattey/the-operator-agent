@@ -10,6 +10,8 @@ type Schema = { properties?: Record<string, unknown>; required?: string[]; addit
 /** Answers like the market world, and refuses a call whose arguments its schema would refuse. */
 export class MarketWorld implements WorldConn {
   calls: { name: string; args: Record<string, unknown> }[] = [];
+  /** What world_channel_inbox answers: messages people sent on the world's channels. */
+  inbox: Record<string, unknown>[] = [];
   async listTools() { return TOOLS; }
   async callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
     const tool = TOOLS.find(t => t.name === name);
@@ -38,6 +40,7 @@ export class MarketWorld implements WorldConn {
         : ok({ text: "Pilots are free for companies with fewer than 10 people. Product A pilot: $4,000." }),
       teamchat_request_approval: ok({ approval_id: "wap-1", status: "pending" }),
       view: { ok: true, data: { run: { clock: "09:00" }, personas: [{ id: "p_owner", display_name: "Samira Patel", role: "owner" }, { id: "p1_cto", display_name: "Owen Brooks", role: "prospect-cto" }] }, error: null },
+      world_channel_inbox: ok({ items: this.inbox }),
       ask_person: { ok: true, data: { persona_id: "p_owner", reply: "The client must keep all data in the EU." }, error: null },
     };
     return text(answers[name] ?? ok({ ok: true }));

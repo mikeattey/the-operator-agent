@@ -62,7 +62,7 @@ test("the request carries the filled prompt, the fenced context, the agent's mod
   assert.match(user, /### inbound_message \(full\)\n<inbound>\nWhat would a pilot cost\?\n<\/inbound>/);
 
   const offered = body.tools.map((t: any) => t.function.name).sort();
-  assert.deepEqual(offered, ["ask_person", "draft_message", "hand_to_owner", "quote_price", "record_opt_out", "request_owner_approval", "send_message", "submit_order", "update_pipeline_stage", "write_memory"],
+  assert.deepEqual(offered, ["ask_person", "draft_message", "hand_to_owner", "quote_price", "record_inbound_contact", "record_opt_out", "request_discount", "request_owner_approval", "send_message", "submit_order", "update_pipeline_stage", "write_memory"],
     "implemented tools only; not the one that is always refused, not read_memory (the context carries it), not book_call while the owner has no open slots");
   const quote = body.tools.find((t: any) => t.function.name === "quote_price").function;
   assert.match(quote.description, /\(policy: await_owner\)$/);
