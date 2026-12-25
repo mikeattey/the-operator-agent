@@ -192,6 +192,9 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
       const taken = db.get<{ person_id: string }>("SELECT person_id FROM calls WHERE slot=?", slotKey(slot));
       if (taken) tighten("never", r14, `${slot} is already booked (${taken.person_id})`);
     }
+    // one call per person: a second booking (another agent, another turn) would hold two of the owner's slots
+    const theirs = person ? db.get<{ slot: string }>("SELECT slot FROM calls WHERE person_id=?", person) : undefined;
+    if (theirs && slotKey(slot) !== theirs.slot) tighten("never", r14, `${person} already has a call booked at ${theirs.slot}`);
   }
 
   if (tool === "offer_discount") {
