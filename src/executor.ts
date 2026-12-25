@@ -6,6 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Db } from "./db.js";
 import { buildContext, instructionSignals, type Event, type Provider } from "./context.js";
 import type { Model, ModelResult, ProposedAction } from "./model.js";
+import { defaultProviders } from "./providers.js";
 import { Memory } from "./memory.js";
 import { companyOf, CONTACTS_PERSON, decide, heldQuote } from "./policy.js";
 import type { Registry } from "./registry/load.js";
@@ -62,6 +63,7 @@ export class Executor {
       prospect_file: ({ event }) => typeof event.payload.person_id === "string"
         ? mem.prospectFile(event.payload.person_id, typeof event.payload.company_id === "string" ? event.payload.company_id : undefined)
         : "(no prospect named in this event)",
+      ...defaultProviders(o.db, mem, () => this.reg),
       ...(o.providers ?? {}),
     };
     this.tools = o.tools ?? TOOLS; this.faults = o.faults ?? {}; this.concurrency = Math.max(1, o.concurrency ?? 1);

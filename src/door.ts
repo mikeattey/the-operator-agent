@@ -76,8 +76,8 @@ const obj = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? v
 export function mailToReply(p: Record<string, unknown>): Record<string, unknown> {
   const from = obj(p.from), msg = obj(p.message);
   return {
-    person_id: str(p.person_id, p.from_person_id, from.person_id, from.id, from.email, p.from, p.sender),
-    company_id: str(p.company_id, from.company_id, p.company),
+    person_id: str(p.person_id, p.from_person_id, p.from_person, from.person_id, from.id, from.email, p.from, p.sender),
+    company_id: str(p.company_id, from.company_id, p.company, p.lead_id),
     email: str(p.from_email, from.email, p.reply_to, typeof p.from === "string" && p.from.includes("@") ? p.from : undefined),
     text: str(p.text, p.body, msg.text, msg.body),
     message_id: str(p.message_id, msg.id, p.id),
