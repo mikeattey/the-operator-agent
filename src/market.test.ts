@@ -11,7 +11,7 @@ import { Db } from "./db.js";
 import { FrontDoor, virtualClock } from "./door.js";
 import { Executor } from "./executor.js";
 import { toolsFor } from "./llm.js";
-import { briefPrices, fact, marketPrice, marketView, pageText, seedBriefPrices, setFact, stepStages, TRANSLATE, worldSlots } from "./market.js";
+import { briefPrices, fact, marketPrice, marketView, pageText, seedBriefPrices, setFact, stepStages, TRANSLATE, worldSlots, worldStage } from "./market.js";
 import { ScriptedModel } from "./model.js";
 import { decide } from "./policy.js";
 import { defaultProviders } from "./providers.js";
@@ -77,7 +77,7 @@ test("actions: each becomes the world's own tool call, with its required argumen
   assert.deepEqual(calls("crm_upsert_lead").map(a => [a.lead_id, a.stage]), [["p2", "opted_out"], ["p1", "contacted"], ["p1", "qualified"], ["p1", "call_booked"], ["p3", "handed_to_owner"]],
     "an opt-out also closes the lead when that person is its only contact; a booking walks the CRM's stage path");
   assert.deepEqual(calls("calendar_book_call"), [{ lead_id: "p1", slot: "p-d1-1000", attendees: "p1_cto", idempotency_key: "call:p1_cto:p-d1-1000" }]);
-  assert.equal(calls("world_channel_send")[1].idempotency_key, "call:p1_cto:p-d1-1000:3", "the invitation is the booking's third call");
+  assert.equal(calls("world_channel_send")[1].idempotency_key, "call:p1_cto:p-d1-1000:2", "the invitation is the booking's second call, before the stage write");
   const states = db.all<{ action_key: string; state: string }>("SELECT action_key, state FROM world_sync ORDER BY action_key");
   assert.ok(states.every(s => s.state === (s.action_key === "prospect:p1_cto" ? "local" : "sent")), JSON.stringify(states));
   const before = world_calls(calls);
@@ -209,7 +209,7 @@ test("exactly once: one stage change is one CRM write, whoever makes it; a stage
   action("stage:p1_cto:call_booked:run-m", "update_pipeline_stage", { person_id: "p1_cto", stage: "call_booked", reason: "booked" });
   await sync.tick();
   assert.deepEqual(calls("crm_upsert_lead").map(a => a.stage), ["contacted", "qualified", "call_booked"], "call_booked written once, after the steps the CRM requires");
-  assert.deepEqual(calls("crm_upsert_lead").map(a => a.idempotency_key), ["call:p1_cto:p-d1-1000:2:via-contacted", "call:p1_cto:p-d1-1000:2:via-qualified", "call:p1_cto:p-d1-1000:2"]);
+  assert.deepEqual(calls("crm_upsert_lead").map(a => a.idempotency_key), ["call:p1_cto:p-d1-1000:3:via-contacted", "call:p1_cto:p-d1-1000:3:via-qualified", "call:p1_cto:p-d1-1000:3"]);
   assert.equal(db.get<{ state: string }>("SELECT state FROM world_sync WHERE action_key='stage:p1_cto:call_booked:run-m'")!.state, "local");
   // a stage the world already lists is not written either (crm_list_leads: p2 is "new")
   action("stage:p2_ops:new:run-m", "update_pipeline_stage", { person_id: "p2_ops", stage: "new", reason: "listed" });
@@ -387,4 +387,21 @@ test("delivery.updated: a live order is handed to pilot delivery for the person 
   assert.equal(told[0].status, "live");
   assert.equal(told[0].order_id, "ord-1");
   assert.ok(db.get("SELECT 1 FROM owner_notices WHERE text LIKE '%building%'"), "a step on the way is recorded for the owner");
+});
+
+test("run 8: a refused stage write does not hold back the customer's invitation; the world's own stage moves count", async () => {
+  const { db, sync, world, action, calls } = setup();
+  await sync.tick();
+  const upsert = world.callTool.bind(world);
+  world.callTool = async (name: string, args: Record<string, unknown>) =>
+    name === "crm_upsert_lead" ? err("invalid_stage_transition") : upsert(name, args);
+  action("call:p1_cto:p-d1-1000", "book_call", { person_id: "p1_cto", to: "p1_cto", slot: "p-d1-1000", subject: "Call", body: "Booked for day 1, 10:00." });
+  await sync.tick();
+  assert.equal(calls("world_channel_send").filter(a => a.idempotency_key === "call:p1_cto:p-d1-1000:2").length, 1, "the invitation went out though the stage was refused");
+  // the CRM lists P1 further along than we wrote: that is where it stands
+  setFact(db, "run-m", "world_stages", { p1: "call_booked" });
+  setFact(db, "run-m", "leads", { leads: [{ lead_id: "p1", stage: "pilot_ordered" }, { lead_id: "p2", stage: "new" }] });
+  assert.equal(worldStage(db, "run-m", "p1"), "pilot_ordered");
+  setFact(db, "run-m", "world_stages", { p1: "call_booked", p2: "handed_to_owner" });
+  assert.equal(worldStage(db, "run-m", "p2"), "handed_to_owner", "an end state we wrote stands over an older listing");
 });

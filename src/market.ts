@@ -145,9 +145,14 @@ export const marketPrice = (db: Db, product: string): number | undefined =>
 /** Where a lead stands in the world CRM: what we last wrote there, else what the world last listed. */
 export function worldStage(db: Db, runId: string, leadId: string): string | undefined {
   const ours = fact<Record<string, string>>(db, "world_stages", runId)?.[leadId];
-  if (ours) return ours;
-  const listed = records(fact(db, "leads", runId)).find(l => l.lead_id === leadId || l.id === leadId);
-  return typeof listed?.stage === "string" ? listed.stage : undefined;
+  const row = records(fact(db, "leads", runId)).find(l => l.lead_id === leadId || l.id === leadId);
+  const listed = typeof row?.stage === "string" ? row.stage : undefined;
+  if (!ours || !listed) return ours ?? listed;
+  // the world moves a lead by itself too (run 8: the order put P1 at pilot_ordered): the further of what we wrote and
+  // what the CRM lists is where it stands, and an end state, whoever wrote it, wins
+  if (END_STAGES.has(ours)) return ours;
+  if (END_STAGES.has(listed)) return listed;
+  return STAGE_LADDER.indexOf(listed) > STAGE_LADDER.indexOf(ours) ? listed : ours;
 }
 export function noteStage(db: Db, runId: string, leadId: string, stage: string): void {
   setFact(db, runId, "world_stages", { ...(fact<Record<string, string>>(db, "world_stages", runId) ?? {}), [leadId]: stage });
@@ -230,15 +235,17 @@ export const TRANSLATE: Record<string, (a: Record<string, unknown>, c: Ctx) => W
     if (!c.has("crm_create_quote")) return undefined;
     const calls: WorldCall[] = [{ tool: "crm_create_quote", args: {
       lead_id: lead(c, a), product_id: need(a.product_id, "product"), price_cents: cents(a.amount), discount_pct: 0, approval_id: c.approvalId ?? "" } }];
-    if (c.has("crm_upsert_lead")) calls.push({ tool: "crm_upsert_lead", args: { lead_id: lead(c, a), stage: "proposal_sent", reason: `quoted ${String(a.product_id)} at ${String(a.amount)}` } });
+    // the customer's message before the stage write: a CRM refusal of a stage must not hold back what they were told
     if (c.has("world_channel_send")) calls.push(mail(c, a));
+    if (c.has("crm_upsert_lead")) calls.push({ tool: "crm_upsert_lead", args: { lead_id: lead(c, a), stage: "proposal_sent", reason: `quoted ${String(a.product_id)} at ${String(a.amount)}` } });
     return calls;
   },
   book_call: (a, c) => {
     if (!c.has("calendar_book_call")) return undefined;
     const calls: WorldCall[] = [{ tool: "calendar_book_call", args: { lead_id: lead(c, a), slot: need(a.slot, "slot"), attendees: need(a.person_id, "person") } }];
-    if (c.has("crm_upsert_lead")) calls.push({ tool: "crm_upsert_lead", args: { lead_id: lead(c, a), stage: "call_booked", reason: `call booked for ${String(a.slot)}` } });
+    // run 8: the stage write was refused and the invitation behind it never went out; the mail goes first now
     if (c.has("world_channel_send") && a.body) calls.push(mail(c, a));
+    if (c.has("crm_upsert_lead")) calls.push({ tool: "crm_upsert_lead", args: { lead_id: lead(c, a), stage: "call_booked", reason: `call booked for ${String(a.slot)}` } });
     return calls;
   },
   update_pipeline_stage: (a, c) => {
