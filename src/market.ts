@@ -124,6 +124,20 @@ export const marketPrice = (db: Db, product: string): number | undefined =>
 
 // ------------------------------------------------------------------ translation
 
+/** Where a lead stands in the world CRM: what we last wrote there, else what the world last listed. */
+export function worldStage(db: Db, runId: string, leadId: string): string | undefined {
+  const ours = fact<Record<string, string>>(db, "world_stages", runId)?.[leadId];
+  if (ours) return ours;
+  const listed = records(fact(db, "leads", runId)).find(l => l.lead_id === leadId || l.id === leadId);
+  return typeof listed?.stage === "string" ? listed.stage : undefined;
+}
+export function noteStage(db: Db, runId: string, leadId: string, stage: string): void {
+  setFact(db, runId, "world_stages", { ...(fact<Record<string, string>>(db, "world_stages", runId) ?? {}), [leadId]: stage });
+}
+/** A stage write the lead is already at: writing it again would be a second effect for one change. */
+export const sameStage = (db: Db, runId: string, c: WorldCall): boolean =>
+  c.tool === "crm_upsert_lead" && typeof c.args.lead_id === "string" && worldStage(db, runId, c.args.lead_id) === c.args.stage;
+
 /** Our pipeline stages in the world CRM's words. */
 export const STAGE_TO_WORLD: Record<string, string> = {
   new: "new", contacted: "contacted", replied: "contacted", qualified: "qualified", call_booked: "call_booked",

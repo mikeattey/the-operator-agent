@@ -18,7 +18,7 @@ export interface World { mcp_url: string; operator_token: string; expires_at?: s
 /** run_id -> world door. In memory only: a token must never reach the disk. */
 export const worlds = new Map<string, World>();
 import { openMarketRun } from "./policy.js";
-import { answerText, approvalCall, fact, pageText, slotList, teamchatChannels, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
+import { answerText, approvalCall, fact, noteStage, pageText, sameStage, slotList, teamchatChannels, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
 
 export interface WorldTool {
   name: string;
@@ -341,12 +341,16 @@ export class WorldSync {
         if (!calls.length) { mark("local", undefined, null); continue; }
         const hasKey = (name: string) => { const t = tools.find(x => x.name === name); return !!t && takesKey(t); };
         const allKeyed = calls.every(c => hasKey(c.tool));
+        // keys first (by position), then drop a stage write the lead is already at: a retry keeps the same keys
+        const toSend = withKeys(calls, r.action_key, hasKey).filter(c => !sameStage(db, runId, c));
+        if (!toSend.length) { mark("local", { skipped: "the lead is already at that stage in the world" }, null); continue; }
         try {
           const results: unknown[] = [];
-          for (const c of withKeys(calls, r.action_key, hasKey)) {
+          for (const c of toSend) {
             if (db.isKilled()) throw new WorldToolError("kill switch on", true);
             // a call without a key is made once: a retry could do it twice
             results.push(await this.callChat(runId, conn, c.tool, c.args, hasKey(c.tool) ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 }));
+            if (c.tool === "crm_upsert_lead") noteStage(db, runId, String(c.args.lead_id), String(c.args.stage));
           }
           mark("sent", results.length === 1 ? results[0] : results, null); n++;
           if (r.tool === "ask_person") {

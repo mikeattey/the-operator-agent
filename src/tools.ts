@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import type { Db } from "./db.js";
 import type { Memory, Kind, Scope } from "./memory.js";
 import type { Registry } from "./registry/load.js";
-import { slotKey } from "./policy.js";
+import { openMarketRun, slotKey } from "./policy.js";
 
 export interface ToolCtx {
   db: Db; reg: Registry; memory: Memory; runId: string; agentId: string;
@@ -46,9 +46,11 @@ export function sandboxSend(db: Db, m: { key: string; person_id: string; to: str
   return { message_id: id, duplicate: false };
 }
 
-const sendKey = (a: Record<string, unknown>) =>
-  // one message per person per thread step (first, followup-1, reply to message X)
-  `send:${str(a.person_id, "person_id")}:${typeof a.in_reply_to === "string" ? `re:${a.in_reply_to}` : str(a.step, "step")}`;
+const sendKey = (a: Record<string, unknown>, c: ToolCtx) =>
+  // one message per person per thread step (first, followup-1, reply to message X); a reply that names neither is
+  // one per person per turn
+  `send:${str(a.person_id, "person_id")}:${typeof a.in_reply_to === "string" && a.in_reply_to ? `re:${a.in_reply_to}`
+    : typeof a.step === "string" && a.step ? a.step : `turn:${c.runId}`}`;
 
 /** Record who works where. The first record stands: a person is not moved to another company by a later claim. */
 export function addProspect(db: Db, person: string, company: string, by: string): { added: boolean; company_id: string } {
@@ -139,7 +141,9 @@ export const TOOLS: Record<string, ToolImpl> = {
   },
   update_pipeline_stage: {
     params: obj({ person_id: PERSON, stage: { type: "string", enum: [...STAGES] }, reason: S("what happened") }, ["person_id", "stage", "reason"]),
-    key: (a, c) => `stage:${str(a.person_id, "person_id")}:${str(a.stage, "stage")}:${c.runId}`,
+    // in a market run a stage is reached once per person: two agents (or two turns) moving p1 to qualified are one
+    // change, one CRM write. Outside one, each run's stage change is its own.
+    key: (a, c) => `stage:${str(a.person_id, "person_id")}:${str(a.stage, "stage")}:${openMarketRun(c.db) ?? c.runId}`,
     execute: (a, _k, c) => {
       const stage = str(a.stage, "stage");
       if (!(STAGES as readonly string[]).includes(stage)) throw new Error(`unknown stage ${stage}`);

@@ -17,7 +17,7 @@ import { decide } from "./policy.js";
 import { defaultProviders } from "./providers.js";
 import { Memory } from "./memory.js";
 import { loadRegistry } from "./registry/load.js";
-import { addProspect, orderId } from "./tools.js";
+import { addProspect, orderId, TOOLS as OUR_TOOLS, type ToolCtx } from "./tools.js";
 import { Tracer } from "./trace.js";
 import { WorldSync, type ToolResult, type WorldConn, type WorldTool } from "./world.js";
 
@@ -223,4 +223,32 @@ test("an opt-out closes the lead only when that person is its only contact", () 
   assert.deepEqual(stages(), ["opted_out"]);
   setFact(db, "run-m", "view", { personas: [{ id: "p1_cto", role: "prospect-cto" }, { id: "p1_cfo", role: "prospect-cfo" }] });
   assert.deepEqual(stages(), [], "a colleague can still write in: the company stays open");
+});
+
+test("exactly once: one stage change is one CRM write, whoever makes it; a stage the lead is at is not written again; one call per person", async () => {
+  const { db, reg, sync, action, calls } = setup();
+  const ctx = (runId: string) => ({ db, runId }) as unknown as ToolCtx;
+  const stage = { person_id: "p1_cto", stage: "qualified", reason: "ready" };
+  assert.equal(OUR_TOOLS.update_pipeline_stage.key(stage, ctx("run-a")), OUR_TOOLS.update_pipeline_stage.key(stage, ctx("run-b")),
+    "two agent runs moving p1 to qualified in one market run are one effect");
+  assert.equal(OUR_TOOLS.send_message.key({ person_id: "p1_cto", in_reply_to: "p1-mail" }, ctx("run-a")), "send:p1_cto:re:p1-mail");
+  assert.equal(OUR_TOOLS.send_message.key({ person_id: "p1_cto" }, ctx("run-a")), "send:p1_cto:turn:run-a", "a reply with no message id or step still has a key");
+  await sync.tick();
+  // book_call writes call_booked; an agent's own update to call_booked afterwards is not a second write
+  action("call:p1_cto:p-d1-1000", "book_call", { person_id: "p1_cto", to: "p1_cto", slot: "p-d1-1000", subject: "Call", body: "Booked." });
+  await sync.tick();
+  action("stage:p1_cto:call_booked:run-m", "update_pipeline_stage", { person_id: "p1_cto", stage: "call_booked", reason: "booked" });
+  await sync.tick();
+  assert.deepEqual(calls("crm_upsert_lead").map(a => a.stage), ["call_booked"], "written once");
+  assert.equal(db.get<{ state: string }>("SELECT state FROM world_sync WHERE action_key='stage:p1_cto:call_booked:run-m'")!.state, "local");
+  // a stage the world already lists is not written either (crm_list_leads: p2 is "new")
+  action("stage:p2_ops:new:run-m", "update_pipeline_stage", { person_id: "p2_ops", stage: "new", reason: "listed" });
+  await sync.tick();
+  assert.equal(calls("crm_upsert_lead").length, 1);
+  // one call per person: the same person in another slot is refused
+  db.run("INSERT INTO calls VALUES (?,?,?,?,?,?)", "p-d1-1000", "p1_cto", "p1", "conversation", "call:p1_cto:p-d1-1000", db.now());
+  db.run("DELETE FROM world_facts WHERE name='bookings'");
+  const again = decide(reg(), db, "conversation", "book_call", { person_id: "p1_cto", to: "p1_cto", slot: "p-d3-1000" });
+  assert.equal(again.tier, "never");
+  assert.match(again.reason, /already has a call booked at p-d1-1000/);
 });
