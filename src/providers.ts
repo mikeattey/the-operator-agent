@@ -73,7 +73,7 @@ export function defaultProviders(db: Db, mem: Memory, reg: () => Registry): Reco
         `already booked: ${j(fact(db, "bookings") ?? "(not read yet)", 500)}`,
         `prices set by the owner: ${prices.length ? prices.map(p => `${p.product_id} pilot ${p.price_cents / 100} USD (${p.source})`).join("; ") : "(none yet: a quote or order needs the owner's price)"}`,
         `policy pages: ${Object.keys(pages).length ? Object.entries(pages).map(([k, v]) => `[${k}] ${j(v, 800)}`).join("\n") : j(fact(db, "policies") ?? "(not read yet)", 600)}`,
-        `mail: write to a person by their person id (e.g. p1_cto) as "to"; it goes out on channel ${mailChannel(db) ?? "(unknown)"}`,
+        `mail: write to a person by their person id (e.g. p1_cto) as "to"; it goes out on their own email channel${mailChannel(db) ? "" : " (channels not read yet)"}`,
       ].join("\n");
     },
     market_candidates: () => {

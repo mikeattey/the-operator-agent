@@ -10,7 +10,7 @@
 // two copies of one call can never interleave inside a process.
 // The world token from start_session is kept in memory only, never in the database, traces or logs.
 import { appendFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Db } from "./db.js";
 import type { Registry } from "./registry/load.js";
@@ -122,8 +122,17 @@ export class FrontDoor {
 
   startSession(args: Record<string, unknown>) {
     const a = parse(StartSession, args);
+    const { db } = this.d;
+    const w0 = obj(a.world);
+    const realWorld = typeof w0.mcp_url === "string" && /^https?:\/\//.test(w0.mcp_url) && !!str(w0.operator_token);
+    if (realWorld && !db.get("SELECT 1 FROM sessions WHERE run_id=?", a.run_id) && !db.get("SELECT 1 FROM door_answers WHERE tool='start_session' AND key=?", a.run_id)) {
+      // a new run is a new world: the run before is kept as a copy (data/runs/<run>.db) and its state cleared, so
+      // its opt-outs, bookings and action keys do not leak into this one (the scenario reuses people, slots and keys)
+      const prev = db.get<{ run_id: string }>("SELECT run_id FROM sessions WHERE mcp_url IS NOT NULL ORDER BY rowid DESC LIMIT 1")?.run_id;
+      db.freshRun(prev && db.path !== ":memory:" ? join(dirname(db.path), "runs", `${prev}.db`) : null);
+      if (prev) this.notice(`session:${a.run_id}:fresh`, `New market run ${a.run_id}: started from a clean state; run ${prev} is kept in data/runs/${prev}.db.`);
+    }
     return this.once("start_session", a.run_id, () => {
-      const { db } = this.d;
       this.clock(a.virtual_now ?? undefined);
       const w = obj(a.world), g = obj(a.goal);
       const goalText = typeof a.goal === "string" ? a.goal : str(g.text);

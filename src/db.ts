@@ -1,7 +1,7 @@
 // One SQLite database holds all run state: events, runs, the action log, approvals, the mail sandbox and control
 // flags. One place for state means "did this happen?" has one answer, which is what makes exactly-once possible.
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
 const SCHEMA = `
@@ -73,12 +73,19 @@ CREATE TABLE IF NOT EXISTS owner_changes (      -- owner.changed events, to be a
   event_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, error TEXT, at TEXT NOT NULL);
 `;
 
+/** What belongs to one market run's world: cleared when the next run starts (after a copy is kept). Spend (the daily
+ *  cap), sessions, relay answers, world facts and business memory stay. */
+const RUN_TABLES = ["events", "runs", "actions", "approvals", "owner_notices", "opt_outs", "sandbox_mail", "prospects", "company_threads",
+  "price_holds", "deferred", "calls", "pipeline", "world_sync", "world_refs", "market_prices", "owner_changes"];
+
 export class Db {
   readonly sql: DatabaseSync;
+  readonly path: string;
   /** Simulated clock: the sales week runs compressed, so time comes from here, never from Date directly. */
   clock: () => string = () => new Date().toISOString();
 
   constructor(path: string) {
+    this.path = path;
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.sql = new DatabaseSync(path);
     this.sql.exec("PRAGMA busy_timeout = 5000"); // the loop, the front door and owner commands share the file
@@ -97,6 +104,20 @@ export class Db {
     const r = this.sql.prepare(q).run(...p);
     return { changes: Number(r.changes) };
   }
+  /** A new market run is a new world: the same people and slots, but nothing done yet. Keep a full copy of the
+   *  database at `archive` (if given and not there yet), then clear what belonged to the run before. */
+  freshRun(archive: string | null): void {
+    if (archive && this.path !== ":memory:" && !existsSync(archive)) {
+      mkdirSync(dirname(archive), { recursive: true });
+      this.sql.exec(`VACUUM INTO '${archive.replace(/'/g, "''")}'`);
+    }
+    const has = (t: string) => !!this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", t);
+    this.tx(() => {
+      for (const t of RUN_TABLES) if (has(t)) this.run(`DELETE FROM ${t}`);
+      if (has("memory")) this.run("DELETE FROM memory WHERE scope IN ('prospect','work')");
+    });
+  }
+
   tx<T>(fn: () => T): T {
     this.sql.exec("BEGIN IMMEDIATE");
     try { const r = fn(); this.sql.exec("COMMIT"); return r; } catch (e) { this.sql.exec("ROLLBACK"); throw e; }
