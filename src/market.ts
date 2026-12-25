@@ -156,6 +156,32 @@ export function noteStage(db: Db, runId: string, leadId: string, stage: string):
 export const sameStage = (db: Db, runId: string, c: WorldCall): boolean =>
   c.tool === "crm_upsert_lead" && typeof c.args.lead_id === "string" && worldStage(db, runId, c.args.lead_id) === c.args.stage;
 
+/** The world CRM's forward path: it refuses a jump (run 8: new -> call_booked was invalid_stage_transition;
+ *  run 7: new -> contacted -> qualified -> call_booked was taken). The end states (handed_to_owner, declined,
+ *  opted_out, closed_lost) are taken from any stage. */
+export const STAGE_LADDER = ["new", "contacted", "qualified", "call_booked", "proposal_sent", "pilot_ordered"];
+
+/** Stage writes the CRM will take: a step up the ladder walks each stage between, a step back is dropped (the
+ *  lead is already past it). Each step keeps a key derived from the write's own, so a retry repeats nothing. */
+export function stepStages(db: Db, runId: string, calls: WorldCall[]): WorldCall[] {
+  const at: Record<string, string | undefined> = {};
+  const out: WorldCall[] = [];
+  for (const c of calls) {
+    const lead = typeof c.args.lead_id === "string" ? c.args.lead_id : undefined;
+    if (c.tool !== "crm_upsert_lead" || !lead) { out.push(c); continue; }
+    const target = String(c.args.stage);
+    const from = lead in at ? at[lead] : worldStage(db, runId, lead);
+    const i = STAGE_LADDER.indexOf(from ?? "new"), j = STAGE_LADDER.indexOf(target);
+    if (j < 0 || i < 0) { out.push(c); at[lead] = target; continue; }
+    if (j <= i) continue; // already there or past it
+    for (const stage of STAGE_LADDER.slice(i + 1, j))
+      out.push({ tool: c.tool, args: { ...c.args, stage, reason: `on the way to ${target}: ${String(c.args.reason ?? "")}`.slice(0, 2000),
+        ...(typeof c.args.idempotency_key === "string" ? { idempotency_key: `${c.args.idempotency_key}:via-${stage}`.slice(0, 200) } : {}) } });
+    out.push(c); at[lead] = target;
+  }
+  return out;
+}
+
 /** Our pipeline stages in the world CRM's words. */
 export const STAGE_TO_WORLD: Record<string, string> = {
   new: "new", contacted: "contacted", replied: "contacted", qualified: "qualified", call_booked: "call_booked",
