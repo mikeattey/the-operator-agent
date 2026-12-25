@@ -167,3 +167,10 @@ test("toolsFor: every tool schema lists each required field once, and each one i
     for (const r of p.required) assert.ok(r in p.properties, `${agent.id}.${t.function.name}: required ${r} is not a property`);
   }
 });
+
+test("a tool with its own reason argument keeps it: update_pipeline_stage records why the stage moved", async () => {
+  const p = provider(ok({ content: null, tool_calls: [toolCall("update_pipeline_stage", { person_id: "p1_cto", stage: "replied", reason: "asked to book a call" })] }));
+  const r = await new LlmModel(cfg(), () => reg, p).propose(conversation, ctx);
+  assert.equal(r.actions[0].reason, "asked to book a call");
+  assert.equal(r.actions[0].args.reason, "asked to book a call");
+});
