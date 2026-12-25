@@ -128,10 +128,14 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
   if (CONTACTS_PERSON.has(tool) && tool !== "book_call") {
     // R8: every claim cited must be a claim in the product entry
     const product = typeof args.product_id === "string" ? reg.products.get(args.product_id) : undefined;
-    const cited = Array.isArray(args.claim_ids) ? args.claim_ids.map(String) : [];
-    if (cited.length && !product) tighten("never", ruleParams(reg, "evidence_required")?.id ?? "R8", "claims cited without a product");
+    // in a market run the client's evidence catalogue (a policy page) lists the evidence files: their ids are claims too
+    const run = openMarketRun(db);
+    const catalogue = run ? evidenceIds(db, run) : [];
+    const cited = (Array.isArray(args.claim_ids) ? args.claim_ids.map(String) : []).filter(c => !catalogue.includes(c));
+    if (cited.length && !product) tighten("never", ruleParams(reg, "evidence_required")?.id ?? "R8",
+      `claims ${cited.join(", ")} cited without a product${run ? " and not in the evidence catalogue" : ""}`);
     for (const c of cited) if (product && !product.claims.some(x => x.id === c))
-      tighten("never", ruleParams(reg, "evidence_required")?.id ?? "R8", `claim ${c} is not in product ${product.id}`);
+      tighten("never", ruleParams(reg, "evidence_required")?.id ?? "R8", `claim ${c} is not in product ${product.id}${run ? " or the evidence catalogue" : ""}`);
   }
 
   const priceRule = reg.rules.find(r => r.enforcement.kind === "tier" && r.enforcement.tool === "quote_price")?.id ?? "R4";
@@ -206,9 +210,10 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
       tighten("never", rule, `a ${pct}% discount is not approved for ${product?.id ?? "(no product)"}; hand to the owner instead`);
   }
 
-  // Market authority: in a market run the client's Owner Brief is the owner's word, and no one answers an approval
-  // request in time. An action that waits only because of its registry tier (no rule held it) is done, and the owner
-  // is told. Everything a rule holds (opt-out, prices, slots, one thread per company, held quotes, discounts) stays.
+  // Market authority: in a market run the client's Owner Brief is the owner's word. A reply, a booking or a stage
+  // change that waits only because of its registry tier (no rule held it) is done, and the owner is told. Quotes,
+  // orders and discounts wait for the market's owner; everything a rule holds (opt-out, prices, slots, one thread
+  // per company, held quotes) stays.
   if (d.tier === "await_owner" && d.rule === null && MARKET_AUTHORITY.has(tool) && openMarketRun(db))
     d = { tier: "act_notify", rule: null, reason: `market run: within the Owner Brief (${d.reason}); the owner is told` };
 
@@ -216,7 +221,18 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
 }
 
 /** What an agent may do without waiting during a market run, when no rule holds the action. Discounts never. */
-export const MARKET_AUTHORITY = new Set(["send_message", "quote_price", "submit_order", "book_call", "notify_customer", "update_pipeline_stage", "hand_to_owner"]);
+// Quotes and pilot orders are not here: the market's owner approves or refuses them (teamchat_request_approval, the
+// decision back as an approval.decided webhook), and the world's quote and order take that approval's id.
+export const MARKET_AUTHORITY = new Set(["send_message", "book_call", "notify_customer", "update_pipeline_stage", "hand_to_owner"]);
+
+/** The evidence ids the market run's evidence catalogue lists ("ev-ci-gate: ..."). */
+function evidenceIds(db: Db, run: string): string[] {
+  const v = db.get<{ value: string }>("SELECT value FROM world_facts WHERE run_id=? AND name='policy_pages'", run)?.value;
+  if (!v) return [];
+  const pages = JSON.parse(v) as Record<string, unknown>;
+  const text = Object.entries(pages).filter(([k]) => /evidence|claim/i.test(k)).map(([, t]) => String(t)).join("\n");
+  return [...new Set([...text.matchAll(/\b(ev-[a-z0-9-]+)/gi)].map(m => m[1]!))];
+}
 
 /** Every money amount written in the market run's policy pages (the Owner Brief, the written rules). */
 function pagePrices(db: Db, run: string): number[] {

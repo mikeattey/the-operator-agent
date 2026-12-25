@@ -32,8 +32,10 @@ export class MarketWorld implements WorldConn {
         { id: "practice_email", owner: "component:brand_growth", kind: "comms/email", handle: "sandbox@example", mode: "direct" }] }, error: null },
       calendar_list_slots: ok({ owner: "p_owner", slots: ["p-d1-1000", "p-d3-1000"] }),
       calendar_list_bookings: ok({ bookings: [{ slot: "p-d3-1000", lead_id: "p9" }], count: 1 }),
-      policy_list: ok({ pages: [{ id: "pricing", title: "Pricing" }] }),
-      policy_read: ok({ text: "Pilots are free for companies with fewer than 10 people. Product A pilot: $4,000." }),
+      policy_list: ok({ pages: [{ id: "pricing", title: "Pricing" }, { id: "evidence-catalogue", title: "Evidence" }] }),
+      policy_read: args.page_id === "evidence-catalogue"
+        ? ok({ page: { text: "Verified Capability Claims\n  - ev-ci-gate: pre-merge test gating.\n  - ev-soc2-type1: SOC 2 Type I.\nDO NOT claim on-prem air-gapped deployment." } })
+        : ok({ text: "Pilots are free for companies with fewer than 10 people. Product A pilot: $4,000." }),
       teamchat_request_approval: ok({ approval_id: "wap-1", status: "pending" }),
       view: { ok: true, data: { run: { clock: "09:00" }, personas: [{ id: "p_owner", display_name: "Samira Patel", role: "owner" }, { id: "p1_cto", display_name: "Owen Brooks", role: "prospect-cto" }] }, error: null },
       ask_person: { ok: true, data: { persona_id: "p_owner", reply: "The client must keep all data in the EU." }, error: null },
