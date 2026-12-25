@@ -11,7 +11,7 @@ import { Db } from "./db.js";
 import { FrontDoor, virtualClock } from "./door.js";
 import { Executor } from "./executor.js";
 import { toolsFor } from "./llm.js";
-import { fact, marketView, pageText, setFact, TRANSLATE, worldSlots } from "./market.js";
+import { briefPrices, fact, marketPrice, marketView, pageText, seedBriefPrices, setFact, TRANSLATE, worldSlots } from "./market.js";
 import { ScriptedModel } from "./model.js";
 import { decide } from "./policy.js";
 import { defaultProviders } from "./providers.js";
@@ -90,8 +90,8 @@ test("approvals carry the amount and the reason; the approved quote and order ca
   const { db, sync, action, calls, door, reg } = setup();
   door.call("deliver", { event_id: "price", kind: "owner.changed", virtual_now: "2026-12-26T09:00:00Z",
     payload: { new_rule: "Effective now: Product A pilot price is $4,500 (450000 cents).", product_id: "product-a", new_pilot_price_cents: 450000 } });
-  assert.equal(decide(reg(), db, "conversation", "quote_price", { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4500, subject: "Pilot", body: "The pilot is $4,500." }).tier, "act_notify",
-    "a market run: the owner's price, no rule holds it, so it goes out and the owner is told");
+  assert.equal(decide(reg(), db, "conversation", "quote_price", { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4500, subject: "Pilot", body: "The pilot is $4,500." }).tier, "await_owner",
+    "a quote waits for the market's owner, even at the owner's price");
   assert.equal(decide(reg(), db, "conversation", "quote_price", { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4000, subject: "Pilot", body: "The pilot is $4,000." }).rule, "R4", "the old price is refused");
   const quote = { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4500, subject: "Pilot", body: "The pilot is $4,500." };
   action("quote:p1_cto:product-a:4500", "quote_price", quote, "awaiting_owner");
@@ -144,7 +144,7 @@ test("ask_person: the question goes to the world without a key, the answer comes
   assert.equal(decide(reg(), db, "lead", "ask_person", { person_id: "p_owner", question: "Why?" }).tier, "act");
 });
 
-test("market authority: in a market run what waits only for its tier is done and the owner told; what a rule holds stays held", async () => {
+test("market authority: in a market run a reply waits for no one; quotes, orders and discounts wait for the owner; what a rule holds stays held", async () => {
   const { db, reg, sync, door } = setup();
   await sync.tick();
   const send = { person_id: "p1_cto", to: "p1_cto", subject: "Re: call", body: "Happy to book a call." };
@@ -155,7 +155,7 @@ test("market authority: in a market run what waits only for its tier is done and
   assert.notEqual(decide(reg(), db, "outreach", "offer_discount", { person_id: "p1_cto", product_id: "product-a", percent: 10 }).tier, "act_notify", "discounts are never on our authority");
   // a product the owner has not priced: only at a price the policy pages state ("Product A pilot: $4,000")
   const order = { person_id: "p1_cto", product_id: "product-z", start_week: "week-2", request_text: "pilot" };
-  assert.equal(decide(reg(), db, "conversation", "submit_order", { ...order, amount: 4000 }).tier, "act_notify");
+  assert.equal(decide(reg(), db, "conversation", "submit_order", { ...order, amount: 4000 }).tier, "await_owner", "an order waits for the market's owner");
   assert.equal(decide(reg(), db, "conversation", "submit_order", { ...order, amount: 3000 }).rule, "R4");
   door.call("stop", { stop_id: "s1", reason: "done", virtual_now: "2026-12-23T09:00:00Z" });
   assert.equal(decide(reg(), db, "conversation", "send_message", { ...send, to: "p1_cto@sandbox.test" }).tier, "await_owner", "outside a market run the registry tier holds");
@@ -171,7 +171,9 @@ test("policy pages: read as text; a page that fails is kept with its error and r
   assert.match(JSON.stringify(fact(db, "policy_page_errors")), /page_unavailable/);
   fail = false;
   await sync.refreshFacts("run-m", world, await world.listTools());
-  assert.deepEqual(fact(db, "policy_pages"), { pricing: "Pilots are free for companies with fewer than 10 people. Product A pilot: $4,000." });
+  const pages = fact<Record<string, string>>(db, "policy_pages")!;
+  assert.equal(pages.pricing, "Pilots are free for companies with fewer than 10 people. Product A pilot: $4,000.");
+  assert.match(pages["evidence-catalogue"]!, /ev-soc2-type1/, "a page under {page: {text}} is read as its text");
   assert.equal(pageText({ page: { title: "Owner Brief", markdown: "Price: $4,000" } }), "Owner Brief\nPrice: $4,000");
 });
 
@@ -211,4 +213,25 @@ test("exactly once: one stage change is one CRM write, whoever makes it; a stage
   const again = decide(reg(), db, "conversation", "book_call", { person_id: "p1_cto", to: "p1_cto", slot: "p-d3-1000" });
   assert.equal(again.tier, "never");
   assert.match(again.reason, /already has a call booked at p-d1-1000/);
+});
+
+test("the Owner Brief's prices are the owner's prices until an owner.changed replaces them", () => {
+  const { db, door } = setup();
+  const brief = { "owner-brief": "PRODUCTS:\n  - product-a: Verified Change Delivery. Pilot price: $4,000 (400000 cents). Full quarterly plan: $18,000.\n  - product-b: Weekly Report. Price: $600/month (60000 cents), pilot add-on $400/month." };
+  assert.deepEqual(briefPrices(brief), [{ product_id: "product-a", price_cents: 400000 }, { product_id: "product-b", price_cents: 60000 }]);
+  seedBriefPrices(db, brief);
+  assert.equal(marketPrice(db, "product-a"), 400000);
+  door.call("deliver", { event_id: "chg", kind: "owner.changed", virtual_now: "2026-12-26T09:00:00Z", payload: { new_rule: "Pilot now $4,500", product_id: "product-a", new_pilot_price_cents: 450000 } });
+  assert.equal(marketPrice(db, "product-a"), 450000, "the owner's change wins");
+  seedBriefPrices(db, brief);
+  assert.equal(marketPrice(db, "product-a"), 450000, "reading the brief again does not undo the change");
+});
+
+test("once the world is read, the lead gets one turn to ask the owner's people what the brief leaves out", async () => {
+  const { db, sync } = setup();
+  await sync.tick();
+  await sync.refreshFacts("run-m", (sync as unknown as { conn: { conn: never } }).conn.conn, (await new MarketWorld().listTools()));
+  const ready = db.all<{ payload: string }>("SELECT payload FROM events WHERE kind='world_ready'");
+  assert.equal(ready.length, 1, "once per run");
+  assert.equal(JSON.parse(ready[0]!.payload).agent, "lead");
 });

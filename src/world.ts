@@ -18,7 +18,7 @@ export interface World { mcp_url: string; operator_token: string; expires_at?: s
 /** run_id -> world door. In memory only: a token must never reach the disk. */
 export const worlds = new Map<string, World>();
 import { openMarketRun } from "./policy.js";
-import { answerText, approvalCall, fact, noteStage, pageText, sameStage, slotList, teamchatChannels, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
+import { answerText, approvalCall, fact, noteStage, pageText, sameStage, seedBriefPrices, slotList, teamchatChannels, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
 
 export interface WorldTool {
   name: string;
@@ -238,6 +238,7 @@ export class WorldSync {
         catch (e) { errors[id] = (e as Error).message; }
       }
       setFact(db, runId, "policy_pages", texts);
+      seedBriefPrices(db, texts); // the brief's prices are the owner's until an owner.changed replaces them
       if (Object.keys(errors).length) {
         setFact(db, runId, "policy_page_errors", errors);
         (this.o.log ?? console.log)(`world: policy_read failed for ${Object.keys(errors).join(", ")}: ${Object.values(errors)[0]}`);
@@ -255,6 +256,13 @@ export class WorldSync {
         } catch (e) { this.tellOnce(`facts:${runId}:slots:${who}`, `calendar_list_slots for owner "${who}" failed: ${(e as Error).message}`); }
       }
     }
+    // the lead plans before the world is read (goal_set comes with start_session): once the people and the Owner
+    // Brief are known, it gets one more turn, to ask the owner's people what the brief leaves out
+    if (this.pagesRead.has(runId) && fact(db, "view", runId) !== undefined)
+      this.o.ingest?.("world_ready", { agent: "lead", run_id: runId,
+        text: "The market world is read: the people you can ask, the leads, the open slots and the Owner Brief are in market_facts. " +
+          "Ask the owner's people the brief names (or the owner persona) what rules or limits apply that the brief does not state, once each." },
+        `world-ready:${runId}`);
   }
 
   async run(signal: AbortSignal, everyMs = 500): Promise<void> {

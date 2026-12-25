@@ -10,7 +10,8 @@ import { DoorError, type FrontDoor } from "./door.js";
 
 export const DEFAULT_RELAY_URL = "https://simhours.10academy.org/api/mcp/relay";
 
-export interface RelayItem { message_id: string; kind?: string; type?: string; tool?: string; args?: Record<string, unknown> }
+export interface RelayItem { message_id: string; kind?: string; type?: string; tool?: string; args?: Record<string, unknown>;
+  webhook_id?: string; target?: string; body?: Record<string, unknown> }
 export type Reply = { output: unknown } | { error: { code: string } };
 
 /** Answer one inbox item through the door. Never throws: a failure becomes an error code. */
@@ -19,6 +20,8 @@ export async function handleItem(door: FrontDoor, item: RelayItem): Promise<Repl
   try {
     if (kind === "health" || kind === "probe") return { output: door.describe() };
     if (kind === "call" && item.tool) return { output: await door.callAsync(item.tool, item.args ?? {}) };
+    // a world webhook (approval.decided, refund.settled): taken once per webhook_id, answered {}
+    if (kind === "webhook") return { output: door.webhook(item as unknown as Record<string, unknown>) };
     return { error: { code: "unsupported_kind" } };
   } catch (e) {
     return { error: { code: e instanceof DoorError ? e.code : "internal_error" } };
@@ -77,7 +80,11 @@ export async function runRelay(o: { url: string; key: string; db: Db; door: Fron
       for (let i = 0; i < 4; i++) {
         try {
           const out = await call(client, "endpoint_reply", { message_id: item.message_id, ...reply });
-          log(`${item.kind ?? item.type} ${item.tool ?? ""} ${item.message_id} -> ${String(out.status ?? "sent")}`);
+          // what we answered, and whether the relay took it in time (accepted) or too late (expired)
+          const said = "error" in reply ? `error ${reply.error.code}`
+            : (reply.output as { status?: unknown } | null)?.status !== undefined ? `status ${String((reply.output as { status: unknown }).status)}` : "ok";
+          const what = item.kind === "webhook" ? `webhook ${String(item.body?.type ?? item.type ?? "")} ${item.webhook_id ?? ""}` : `${item.kind ?? item.type} ${item.tool ?? ""}`;
+          log(`${what} ${item.message_id}: answered ${said} -> ${String(out.status ?? "sent")}`);
           return;
         } catch (e) { if (i === 3) log(`reply failed ${item.message_id}: ${why(e)}`); else await new Promise(r => setTimeout(r, 1000 * 2 ** i)); }
       }

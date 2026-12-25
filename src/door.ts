@@ -90,11 +90,25 @@ export function mailToReply(p: Record<string, unknown>): Record<string, unknown>
   };
 }
 
+/** What leaves the door: the contract's fields only (the door's own _ev stays inside). ack is true: the event was
+ *  taken (the operator contract's ack; a string there read as no answer in practice runs). */
+function publicAnswer(a: unknown): unknown {
+  if (!a || typeof a !== "object" || !("_ev" in a)) return a;
+  const { _ev, ...rest } = a as Record<string, unknown>;
+  void _ev;
+  return rest;
+}
+
 export class FrontDoor {
   constructor(private d: DoorDeps) {}
 
   /** Call a tool by name, as the transport receives it. */
   call(tool: string, args: Record<string, unknown> = {}): unknown {
+    return publicAnswer(this.callRaw(tool, args));
+  }
+
+  /** The answer with the door's own fields (_ev: the queued event behind a deliver), for callAsync. */
+  private callRaw(tool: string, args: Record<string, unknown> = {}): unknown {
     try {
       switch (tool) {
         case "describe": return this.describe();
@@ -114,11 +128,41 @@ export class FrontDoor {
   /** A call as the transport receives it, answered when it is done: deliver waits for the agents (answerWithinMs)
    *  and answers "handled" with what they did; every other tool answers at once. */
   async callAsync(tool: string, args: Record<string, unknown> = {}): Promise<unknown> {
-    const first = this.call(tool, args);
+    const raw = this.callRaw(tool, args);
+    const first = publicAnswer(raw);
     if (tool !== "deliver" || !this.d.answerWithinMs) return first;
-    const a = first as { event_id: string; status: string; ack?: string };
-    if (a.status !== "accepted" || !a.ack) return first;
-    return this.settle(a.event_id, a.ack, first);
+    const a = raw as { event_id: string; status: string; _ev?: string };
+    if (a.status !== "accepted" || !a._ev) return first;
+    return this.settle(a.event_id, a._ev, first);
+  }
+
+  /** A world webhook (kind "webhook" over the relay): {type, webhook_id, body: {type, timestamp, data}}. Acted on
+   *  once per webhook_id; the answer is {} (the relay wants it within 10 s). approval.decided is the owner's
+   *  decision on an approval we sent to the world; anything else is recorded for the owner. */
+  webhook(item: Record<string, unknown>): Record<string, never> {
+    const body = obj(item.body);
+    const type = String(body.type ?? item.type ?? "");
+    const id = String(item.webhook_id ?? item.message_id ?? "");
+    const run = openMarketRun(this.d.db) ?? "no-run";
+    this.once("webhook", id || `${run}:${type}:${JSON.stringify(body.data ?? {})}`, () => {
+      const data = obj(body.data);
+      this.log({ tool: "webhook", webhook_id: id, type, data });
+      if (type === "approval.decided") this.applyApproval(run, `webhook:${id}`, data);
+      else this.notice(`webhook:${run}:${id}`, `The market sent a ${type || "webhook"} (${id}); recorded, nothing to do: ${JSON.stringify(data).slice(0, 300)}`);
+      return {};
+    });
+    return {};
+  }
+
+  /** The owner's decision on an approval, from the market: applied once, like the owner's own command. */
+  private applyApproval(run: string, ref: string, payload: Record<string, unknown>): string | null | undefined {
+    const d = approvalDecision(this.d.db, payload);
+    if (!d) {
+      this.notice(`door:${run}:${ref}`, `The market sent approval.decided (${ref}) for an approval we did not request or could not read; nothing was done.`);
+      return undefined;
+    }
+    // the same dedupe key as an owner command, so a decision made both ways is applied once
+    return this.d.ingest("owner_decision", { ...d, market_event_id: ref }, `decision:${d.approval_id}:${d.decision}`);
   }
 
   /** Wait until the agents have finished event `ack`, then answer with what they did, once: a retry gets the same
@@ -155,7 +199,7 @@ export class FrontDoor {
       ? (said.length ? said.join("; ") : "read; nothing to do")
       : state === "deferred" ? `waiting for earlier work on the same company; ${said.join("; ") || "nothing done yet"}`
       : `could not finish: the owner was told; ${said.join("; ") || "nothing done"}`;
-    return { event_id: eventId, status: state === "done" ? "handled" : "deferred", ack, summary: summary.slice(0, 2000),
+    return { event_id: eventId, status: state === "done" ? "handled" : "deferred", ack: true, summary: summary.slice(0, 2000),
       usage: { prompt_tokens: use?.i ?? 0, completion_tokens: use?.o ?? 0, cost_usd: Number((use?.c ?? 0).toFixed(6)) } };
   }
 
@@ -224,17 +268,12 @@ export class FrontDoor {
       this.clock(a.virtual_now ?? undefined);
       const payload = obj(a.payload);
       this.log({ tool: "deliver", event_id: a.event_id, kind: a.kind, virtual_now: a.virtual_now, payload });
-      if (this.d.db.isKilled()) return { event_id: a.event_id, status: "ignored", summary: "stopped: the kill switch is on, nothing was done" };
-      if (a.kind === "tick") return { event_id: a.event_id, status: "handled", summary: `clock at ${a.virtual_now ?? "unchanged"}` };
+      if (this.d.db.isKilled()) return { event_id: a.event_id, status: "ignored", ack: true, summary: "stopped: the kill switch is on, nothing was done" };
+      if (a.kind === "tick") return { event_id: a.event_id, status: "handled", ack: true, summary: `clock at ${a.virtual_now ?? "unchanged"}` };
       if (a.kind === "approval.decided") {
-        const d = approvalDecision(this.d.db, payload);
-        if (!d) {
-          this.notice(`door:${run}:${a.event_id}`, `The market sent approval.decided (${a.event_id}) for an approval we did not request or could not read; nothing was done.`);
-          return { event_id: a.event_id, status: "ignored", summary: "approval not recognised; recorded for the owner" };
-        }
-        // the same dedupe key as an owner command, so a decision made both ways is applied once
-        const ev = this.d.ingest("owner_decision", { ...d, market_event_id: a.event_id }, `decision:${d.approval_id}:${d.decision}`);
-        return { event_id: a.event_id, status: "accepted", ack: ev ?? undefined, summary: `${d.approval_id} ${d.decision}` };
+        const ev = this.applyApproval(run, a.event_id, payload);
+        if (ev === undefined) return { event_id: a.event_id, status: "ignored", ack: true, summary: "approval not recognised; recorded for the owner" };
+        return { event_id: a.event_id, status: "accepted", ack: true, _ev: ev ?? undefined, summary: "owner decision applied" };
       }
       if (a.kind === "owner.changed") {
         // the owner's new rule: a price is applied in code at once (quotes are checked against it), the world's CRM
@@ -246,18 +285,18 @@ export class FrontDoor {
           db.run("INSERT INTO market_prices (product_id, price_cents, source, at) VALUES (?,?,?,?) ON CONFLICT(product_id) DO UPDATE SET price_cents=excluded.price_cents, source=excluded.source, at=excluded.at",
             payload.product_id, price, `owner.changed ${a.event_id}`, db.now());
         const ev = this.d.ingest("owner_changed", { agent: "lead", ...payload, text: String(payload.new_rule ?? JSON.stringify(payload)), market_event_id: a.event_id, run_id: run }, `door:${run}:${a.event_id}`);
-        return { event_id: a.event_id, status: "accepted", ack: ev ?? undefined, summary: "owner change applied; lead told" };
+        return { event_id: a.event_id, status: "accepted", ack: true, _ev: ev ?? undefined, summary: "owner change applied; lead told" };
       }
       const kind = ROUTES[a.kind];
       if (!kind) {
         this.notice(`door:${run}:${a.event_id}`, `The market sent a ${a.kind} event (${a.event_id}) that no agent handles yet; it was recorded and nothing was done.`);
-        return { event_id: a.event_id, status: "ignored", summary: `no handler for ${a.kind} yet; recorded for the owner` };
+        return { event_id: a.event_id, status: "ignored", ack: true, summary: `no handler for ${a.kind} yet; recorded for the owner` };
       }
       const queued = kind === "reply_received" ? mailToReply(payload) : { ...payload, market_kind: a.kind };
       // a person who writes to us from the market, with their company, is a prospect: recorded so R9 can hold the thread
       if (typeof queued.person_id === "string" && typeof queued.company_id === "string") addProspect(this.d.db, queued.person_id, queued.company_id, "market");
       const ev = this.d.ingest(kind, { ...queued, market_event_id: a.event_id, run_id: run }, `door:${run}:${a.event_id}`);
-      return { event_id: a.event_id, status: "accepted", ack: ev ?? undefined, summary: `queued as ${kind}` };
+      return { event_id: a.event_id, status: "accepted", ack: true, _ev: ev ?? undefined, summary: `queued as ${kind}` };
     });
   }
 

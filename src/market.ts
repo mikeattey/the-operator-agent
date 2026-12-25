@@ -118,6 +118,24 @@ export function teamchatChannels(db: Db): string[] {
   return [...new Set([fact<string>(db, "teamchat_channel"), ...names, "approvals", "owner"].filter((x): x is string => typeof x === "string" && !!x))];
 }
 
+/** The prices the Owner Brief states ("product-a: ... Pilot price: $4,000 (400000 cents)"), as the owner's prices
+ *  until an owner.changed replaces them: a brief price never overwrites a change. */
+export function briefPrices(pages: Record<string, unknown>): { product_id: string; price_cents: number }[] {
+  const text = Object.entries(pages).filter(([k]) => /brief/i.test(k)).map(([, t]) => String(t)).join("\n");
+  const out: { product_id: string; price_cents: number }[] = [];
+  for (const line of text.split(/\n/)) {
+    const id = line.match(/\b(product-[a-z0-9-]+)\b/i)?.[1];
+    if (!id || out.some(p => p.product_id === id)) continue;
+    const m = line.match(/pilot price:?\s*\$\s?([\d,]+(?:\.\d+)?)/i) ?? line.match(/\bprice:?\s*\$\s?([\d,]+(?:\.\d+)?)/i);
+    if (m) out.push({ product_id: id.toLowerCase(), price_cents: Math.round(Number(m[1]!.replace(/,/g, "")) * 100) });
+  }
+  return out;
+}
+export function seedBriefPrices(db: Db, pages: Record<string, unknown>): void {
+  for (const p of briefPrices(pages))
+    db.run("INSERT OR IGNORE INTO market_prices (product_id, price_cents, source, at) VALUES (?,?,?,?)", p.product_id, p.price_cents, "owner brief", db.now());
+}
+
 /** A market product's price in cents, set by the owner during this deployment. */
 export const marketPrice = (db: Db, product: string): number | undefined =>
   db.get<{ price_cents: number }>("SELECT price_cents FROM market_prices WHERE product_id=?", product)?.price_cents;

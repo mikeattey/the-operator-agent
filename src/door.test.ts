@@ -149,7 +149,8 @@ test("relay items: health answers describe, calls go to the door, bad input beco
   assert.deepEqual(await handleItem(door, { message_id: "c", kind: "call", tool: "status", args: {} }), { output: door.status() });
   assert.deepEqual(await handleItem(door, { message_id: "x", kind: "call", tool: "deliver", args: { kind: "tick" } }), { error: { code: "invalid_arguments" } });
   assert.deepEqual(await handleItem(door, { message_id: "y", kind: "call", tool: "nope" }), { error: { code: "unknown_tool" } });
-  assert.deepEqual(await handleItem(door, { message_id: "z", kind: "webhook" }), { error: { code: "unsupported_kind" } });
+  assert.deepEqual(await handleItem(door, { message_id: "w", kind: "webhook", webhook_id: "msg_x_evt_1", body: { type: "ping", data: {} } }), { output: {} }, "a world webhook is taken: {}");
+  assert.deepEqual(await handleItem(door, { message_id: "z", kind: "mystery" }), { error: { code: "unsupported_kind" } });
 });
 
 test("mail field spellings and redaction", () => {
@@ -167,9 +168,11 @@ test("a scenario's event ids repeat in every run: the same event_id in a new run
   const a = door.call("deliver", mail);
   assert.deepEqual(door.call("deliver", mail), a, "a repeat within the run is answered once");
   door.call("start_session", { ...session("run-b"), virtual_now: "2026-12-22T09:00:00Z" }); // the same virtual start time
-  const b = door.call("deliver", mail) as { ack: string };
-  assert.notDeepEqual(b, a, "the next run's p1-mail is handled, not answered from the earlier run");
+  const b = door.call("deliver", mail) as { ack: unknown };
+  assert.equal(b.ack, true, "ack is true: the event was taken");
+  assert.ok(db.get("SELECT 1 FROM door_answers WHERE tool='deliver' AND key='run-b:p1-mail'"), "the next run's p1-mail is its own call, not answered from the earlier run");
   assert.equal(events().filter(e => e.kind === "reply_received").length, 1, "run-a's events were cleared with its world; run-b's mail is queued");
+  assert.ok(!JSON.stringify(b).includes("_ev"), "the door's own fields stay inside");
   assert.equal(openMarketRun(db), "run-b");
   assert.ok(db.get<{ stopped_at: string | null }>("SELECT stopped_at FROM sessions WHERE run_id='run-a'")!.stopped_at, "run-a is closed");
 });
