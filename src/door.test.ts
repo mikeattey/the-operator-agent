@@ -81,10 +81,10 @@ test("deliver: a received mail is queued once as a reply; a repeat with the same
 
 test("deliver: an event kind no agent handles is recorded, told to the owner and answered ignored", () => {
   const { door, events, db } = setup();
-  const r = door.call("deliver", { event_id: "e-2", kind: "owner.changed", payload: { field: "open_slots" } }) as { status: string };
+  const r = door.call("deliver", { event_id: "e-2", kind: "weather.changed", payload: { field: "rain" } }) as { status: string };
   assert.equal(r.status, "ignored");
   assert.equal(events().length, 0);
-  assert.match(db.get<{ text: string }>("SELECT text FROM owner_notices ORDER BY notice_id DESC")!.text, /owner\.changed .* no agent handles yet/);
+  assert.match(db.get<{ text: string }>("SELECT text FROM owner_notices ORDER BY notice_id DESC")!.text, /weather\.changed .* no agent handles yet/);
 });
 
 test("deliver: a tick moves the clock and queues nothing", () => {

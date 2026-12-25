@@ -13,4 +13,8 @@ first messages and follow-ups; conversation answers replies; pilot-delivery runs
 report_to_owner: numbers first, then what you need. Ask the owner with request_owner_approval when a decision is
 theirs; the answer comes back as an owner_answer event.
 
+Market runs: market_facts shows the world's leads, open call slots, the owner's prices and the client's policy
+pages. An owner_changed event is a rule the owner changed (for example a new price): it already applies in code;
+plan around it and tell the specialists whose open work it touches.
+
 TODO: full instructions.

@@ -18,6 +18,7 @@ export interface World { mcp_url: string; operator_token: string; expires_at?: s
 /** run_id -> world door. In memory only: a token must never reach the disk. */
 export const worlds = new Map<string, World>();
 import { openMarketRun } from "./policy.js";
+import { approvalCall, isoTimes, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
 
 export interface WorldTool {
   name: string;
@@ -63,7 +64,8 @@ export const BINDINGS: Record<string, RegExp[]> = {
   submit_order: [/^delivery[_.-]?(submit|order|create)/i, /(submit|create|place)[_.-]?order/i],
   approval: [/^approvals?[_.-]?request/i, /request[_.-]?approval/i, /approval.*(create|ask)/i],
 };
-export const WORLD_TOOLS = Object.keys(BINDINGS).filter(t => t !== "approval");
+/** Our tools whose done actions are written to the world: those with a generic binding or a market translation. */
+export const WORLD_TOOLS = [...new Set([...Object.keys(BINDINGS).filter(t => t !== "approval"), ...Object.keys(TRANSLATE)])];
 
 export function bind(ours: string, tools: WorldTool[]): WorldTool | undefined {
   for (const re of BINDINGS[ours] ?? []) { const t = tools.find(x => re.test(x.name)); if (t) return t; }
@@ -161,11 +163,15 @@ export interface SyncOptions {
   maxAttempts?: number;   // sync attempts per item before the owner is told (each attempt retries transient errors itself)
   retryMs?: number;       // first wait between sync attempts; doubles each time
   callOptions?: { attempts?: number; baseMs?: number; sleep?: (ms: number) => Promise<void> };
+  factsEveryMs?: number;  // how often the world's read tools are read again (default 30 s)
 }
 
 export class WorldSync {
   private conn?: { runId: string; conn: WorldConn; tools: WorldTool[] };
   private told = new Set<string>();
+  private factsAt = 0;
+  private pagesRead = new Set<string>();
+  private slotOwner?: string;
   constructor(private o: SyncOptions) {}
 
   /** Push what is waiting, once. Returns how many items were written to the world. */
@@ -176,8 +182,47 @@ export class WorldSync {
     const world = worlds.get(runId);
     if (!world) { this.tellOnce(`world:${runId}:token`, `Market run ${runId}: the world token is not in memory (the operator restarted?), so nothing can be written to the world until the next start_session.`); return 0; }
     const c = await this.connection(runId, world);
+    if (Date.now() - this.factsAt >= (this.o.factsEveryMs ?? 30_000)) { this.factsAt = Date.now(); await this.refreshFacts(runId, c.conn, c.tools); }
     const started = db.get<{ started_at: string }>("SELECT started_at FROM sessions WHERE run_id=?", runId)!.started_at;
-    return (await this.pushApprovals(runId, started, c.conn, c.tools)) + (await this.pushActions(runId, started, c.conn, c.tools));
+    return (await this.pushApprovals(runId, started, c.conn, c.tools)) + (await this.pushActions(runId, started, c.conn, c.tools))
+      + (await this.pushOwnerChanges(runId, c.conn, c.tools));
+  }
+
+  /** Read what the world says (leads, policies, open slots, bookings, channels) into world_facts, for the agents'
+   *  context and the book_call check. A read that fails keeps the last answer; the owner is told once. */
+  async refreshFacts(runId: string, conn: WorldConn, tools: WorldTool[]): Promise<void> {
+    const { db } = this.o;
+    const has = (n: string) => tools.some(t => t.name === n);
+    const read = async (name: string, tool: string, args: Record<string, unknown> = {}) => {
+      if (!has(tool)) return undefined;
+      try { const v = await callWorld(conn, tool, args, { ...this.o.callOptions, attempts: 2 }); setFact(db, runId, name, v); return v; }
+      catch (e) { this.tellOnce(`facts:${runId}:${name}`, `Could not read ${name} from the market world (${tool}): ${(e as Error).message}. The agents work from the last answer, if any.`); return undefined; }
+    };
+    await read("leads", "crm_list_leads");
+    await read("channels", "world_channel_list");
+    await read("bookings", "calendar_list_bookings");
+    const pages = await read("policies", "policy_list");
+    if (has("policy_read") && pages !== undefined && !this.pagesRead.has(runId)) {
+      this.pagesRead.add(runId);
+      const texts: Record<string, unknown> = {};
+      for (const p of records(pages).slice(0, 8)) {
+        const id = p.page_id ?? p.id;
+        if (typeof id !== "string") continue;
+        try { texts[id] = await callWorld(conn, "policy_read", { page_id: id }, { ...this.o.callOptions, attempts: 2 }); } catch { /* listed, not read */ }
+      }
+      setFact(db, runId, "policy_pages", texts);
+    }
+    if (has("calendar_list_slots")) {
+      // the owner's id is not given; try what the run tells us, then the plain word
+      const owner = db.get<{ owner: string | null }>("SELECT json_extract(brief, '$.owner') owner FROM sessions WHERE run_id=?", runId)?.owner;
+      const fromView = this.slotOwner ? [] : ownerIds(await read("view", "view"));
+      for (const who of [...new Set([this.slotOwner, ...fromView, owner, "owner", "owner-dev"].filter((x): x is string => !!x))].slice(0, 5)) {
+        try {
+          const v = await callWorld(conn, "calendar_list_slots", { owner: who }, { ...this.o.callOptions, attempts: 2 });
+          setFact(db, runId, "slots", isoTimes(v)); setFact(db, runId, "slots_raw", v); this.slotOwner = who; break;
+        } catch (e) { this.tellOnce(`facts:${runId}:slots:${who}`, `calendar_list_slots for owner "${who}" failed: ${(e as Error).message}`); }
+      }
+    }
   }
 
   async run(signal: AbortSignal, everyMs = 500): Promise<void> {
@@ -195,6 +240,7 @@ export class WorldSync {
     const conn = await (this.o.connect ?? connectWorld)(world);
     const tools = await conn.listTools();
     this.conn = { runId, conn, tools };
+    this.factsAt = 0; // a new run: read its facts at once
     if (this.o.toolsFile) {
       mkdirSync(dirname(this.o.toolsFile), { recursive: true });
       writeFileSync(this.o.toolsFile, JSON.stringify({ run_id: runId, listed_at: new Date().toISOString(), tools }, null, 2) + "\n");
@@ -221,8 +267,10 @@ export class WorldSync {
       const args = JSON.parse(r.args) as Record<string, unknown>;
       const title = `${r.agent_id} wants to ${r.tool}`;
       try {
-        const out = await callWorld(conn, tool.name, buildArgs(tool, { key: r.approval_id, args: { ...args, body: undefined, subject: undefined }, title, text: r.summary }),
-          takesKey(tool) ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 });
+        const known = approvalCall(this.ctx(r.approval_id, tools), { summary: r.summary, tool: r.tool, args });
+        const callArgs = known ? withKeys([known], r.approval_id)[0].args
+          : buildArgs(tool, { key: r.approval_id, args: { ...args, body: undefined, subject: undefined }, title, text: r.summary });
+        const out = await callWorld(conn, tool.name, callArgs, takesKey(tool) ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 });
         mark("sent", idOf(out), null); n++;
       } catch (e) {
         mark("failed", null, (e as Error).message);
@@ -248,13 +296,38 @@ export class WorldSync {
       const mark = (state: string, result: unknown, error: string | null, nextAt = 0) =>
         db.run("INSERT INTO world_sync (action_key, run_id, world_tool, state, attempts, next_at, result, error, updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(action_key) DO UPDATE SET world_tool=excluded.world_tool, state=excluded.state, attempts=excluded.attempts, next_at=excluded.next_at, result=excluded.result, error=excluded.error, updated_at=excluded.updated_at",
           r.action_key, runId, tool?.name ?? null, state, attempts, nextAt, result === undefined ? null : JSON.stringify(result), error, db.now());
+      const ours = JSON.parse(r.args) as Record<string, unknown>;
+      let calls: WorldCall[] | undefined;
+      try { calls = TRANSLATE[r.tool]?.(ours, this.ctx(r.action_key, tools, r.action_key)); }
+      catch (e) {
+        if (!(e instanceof MarketError)) throw e;
+        mark("unbound", undefined, e.message);
+        this.tellOnce(`args:${r.action_key}`, `${r.tool} (${r.action_key}) cannot be written to the market world: ${e.message}. It stays local.`);
+        continue;
+      }
+      if (calls) {
+        if (!calls.length) { mark("local", undefined, null); continue; }
+        try {
+          const results: unknown[] = [];
+          for (const c of withKeys(calls, r.action_key)) { if (db.isKilled()) throw new WorldToolError("kill switch on", true); results.push(await callWorld(conn, c.tool, c.args, this.o.callOptions)); }
+          mark("sent", results.length === 1 ? results[0] : results, null); n++;
+        } catch (e) {
+          const max = this.o.maxAttempts ?? 5;
+          if (attempts >= max) {
+            mark("failed", undefined, (e as Error).message);
+            db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", `world:${r.action_key}`,
+              `${r.tool} (${r.action_key}) could not be written to the market world after ${attempts} attempts: ${(e as Error).message}.`, db.now());
+          } else mark("retry", undefined, (e as Error).message, Date.now() + (this.o.retryMs ?? 2000) * 2 ** (attempts - 1));
+        }
+        continue;
+      }
       if (!tool) {
         mark("unbound", undefined, `no world tool for ${r.tool}`);
         this.tellOnce(`bind:${r.tool}`, `The market world has no tool matching ${r.tool}; those actions stay local. See data/door/world-tools.json.`);
         continue;
       }
       let args: Record<string, unknown>;
-      try { args = buildArgs(tool, { key: r.action_key, args: JSON.parse(r.args) }); }
+      try { args = buildArgs(tool, { key: r.action_key, args: ours }); }
       catch (e) { mark("unbound", undefined, (e as Error).message); this.tellOnce(`args:${r.tool}`, `World tool ${tool.name}: ${(e as Error).message}. Those actions stay local until the binding is fixed.`); continue; }
       const keyed = takesKey(tool);
       try {
@@ -279,11 +352,69 @@ export class WorldSync {
     return n;
   }
 
+  private ctx(key: string, tools: WorldTool[], actionKey?: string): Ctx {
+    const { db } = this.o;
+    const approvalId = actionKey ? db.get<{ world_id: string | null }>(
+      "SELECT w.world_id FROM approvals p JOIN world_refs w USING (approval_id) WHERE p.action_key=? AND w.state='sent'", actionKey)?.world_id ?? undefined : undefined;
+    return { db, key, approvalId, has: n => tools.some(t => t.name === n) };
+  }
+
+  /** The owner's changed rules, applied in the world's CRM (crm_apply_owner_policy), once each. */
+  private async pushOwnerChanges(runId: string, conn: WorldConn, tools: WorldTool[]): Promise<number> {
+    const { db } = this.o;
+    if (!tools.some(t => t.name === "crm_apply_owner_policy")) return 0;
+    let n = 0;
+    for (const r of db.all<{ event_id: string; payload: string }>("SELECT event_id, payload FROM owner_changes WHERE run_id=? AND state='pending' ORDER BY at", runId)) {
+      if (db.isKilled()) break;
+      const p = JSON.parse(r.payload) as Record<string, unknown>;
+      const price = Number(p.new_pilot_price_cents ?? p.min_price_cents);
+      const lastSize = db.get<{ v: string }>("SELECT json_extract(payload, '$.min_free_company_size') v FROM owner_changes WHERE json_extract(payload, '$.min_free_company_size') IS NOT NULL ORDER BY at DESC LIMIT 1")?.v;
+      const size = Number(p.min_free_company_size ?? p.new_min_free_company_size ?? lastSize ?? this.minFreeSize(runId));
+      const done = (state: string, error: string | null) => db.run("UPDATE owner_changes SET state=?, error=? WHERE event_id=?", state, error, r.event_id);
+      if (!Number.isFinite(price) || !Number.isFinite(size)) {
+        done("skipped", "the change names no price, or the minimum free company size is unknown");
+        this.tellOnce(`owner-change:${r.event_id}`, `Owner change ${r.event_id} was not applied in the world CRM: ${!Number.isFinite(price) ? "it names no price" : "the minimum free company size is not known"}. Our own price is updated.`);
+        continue;
+      }
+      try {
+        await callWorld(conn, "crm_apply_owner_policy", { min_price_cents: price, min_free_company_size: size, idempotency_key: `owner-change:${r.event_id}` }, this.o.callOptions);
+        done("sent", null); n++;
+      } catch (e) {
+        done("failed", (e as Error).message);
+        db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", `owner-change:${r.event_id}:failed`,
+          `Owner change ${r.event_id} could not be applied in the world CRM: ${(e as Error).message}.`, db.now());
+      }
+    }
+    return n;
+  }
+
+  /** The minimum free company size, if the world's policy pages state one. */
+  private minFreeSize(runId: string): number | undefined {
+    const pages = this.o.db.get<{ value: string }>("SELECT value FROM world_facts WHERE run_id=? AND name='policy_pages'", runId)?.value ?? "";
+    const m = /(?:min(?:imum)?[_ ]free[_ ]company[_ ]size|free[^.]{0,40}?(?:companies|teams)[^.]{0,30}?(?:of|with|under|below|fewer than|up to)\s*)\D{0,10}(\d+)/i.exec(pages);
+    return m ? Number(m[1]) : undefined;
+  }
+
   private tellOnce(ref: string, text: string) {
     if (this.told.has(ref) || this.o.db.get("SELECT 1 FROM owner_notices WHERE action_key=?", ref)) { this.told.add(ref); return; }
     this.told.add(ref);
     this.o.db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", ref, text, this.o.db.now());
   }
+}
+
+/** Ids of people the world's view calls the owner (role, title or key naming the owner or founder). */
+export function ownerIds(view: unknown): string[] {
+  const out: string[] = [];
+  const walk = (x: unknown, key = "") => {
+    if (Array.isArray(x)) { x.forEach(v => walk(v, key)); return; }
+    if (!x || typeof x !== "object") { if (typeof x === "string" && /^owner([_-]?id)?$/i.test(key)) out.push(x); return; }
+    const o = x as Record<string, unknown>;
+    const id = [o.person_id, o.persona_id, o.id].find(v => typeof v === "string") as string | undefined;
+    if (id && /owner|founder/i.test(`${String(o.role ?? "")} ${String(o.title ?? "")} ${key}`)) out.push(id);
+    for (const [k, v] of Object.entries(o)) walk(v, k);
+  };
+  walk(view);
+  return [...new Set(out)];
 }
 
 /** The world's approval decision, in our terms: our approval id and approved or rejected, or null when unknown. */

@@ -5,6 +5,7 @@ import type { Db } from "./db.js";
 import type { Provider } from "./context.js";
 import type { Memory } from "./memory.js";
 import type { Registry } from "./registry/load.js";
+import { fact, mailChannel, marketPrice, records, worldSlots } from "./market.js";
 
 const scalar = (v: unknown) => typeof v === "string" || typeof v === "number" || typeof v === "boolean";
 const SKIP = new Set(["market", "text", "body", "agent"]);
@@ -57,9 +58,32 @@ export function defaultProviders(db: Db, mem: Memory, reg: () => Registry): Reco
       if (!c) return "(no company named in this event)";
       return mem.current("prospect", `company:${c}`).map(e => `${e.kind} ${e.key}: ${e.value}`).join("\n") || `(nothing known yet about ${c})`;
     },
+    market_facts: () => {
+      const s = session();
+      if (!s) return "(no market run open)";
+      const j = (v: unknown, max = 1500) => { const t = typeof v === "string" ? v : JSON.stringify(v); return t.length > max ? `${t.slice(0, max)} [cut]` : t; };
+      const leads = records(fact(db, "leads"));
+      const slots = worldSlots(db);
+      const pages = fact<Record<string, unknown>>(db, "policy_pages") ?? {};
+      const prices = db.all<{ product_id: string; price_cents: number; source: string }>("SELECT product_id, price_cents, source FROM market_prices");
+      return [
+        `leads in the world CRM (lead_id = company): ${leads.length ? j(leads) : "(not read yet)"}`,
+        `owner's open call slots: ${slots.length ? slots.join(", ") : "(none known: hand to the owner instead of booking)"}`,
+        `already booked: ${j(fact(db, "bookings") ?? "(not read yet)", 500)}`,
+        `prices set by the owner: ${prices.length ? prices.map(p => `${p.product_id} pilot ${p.price_cents / 100} USD (${p.source})`).join("; ") : "(none yet: a quote or order needs the owner's price)"}`,
+        `policy pages: ${Object.keys(pages).length ? Object.entries(pages).map(([k, v]) => `[${k}] ${j(v, 800)}`).join("\n") : j(fact(db, "policies") ?? "(not read yet)", 600)}`,
+        `mail: write to a person by their person id (e.g. p1_cto) as "to"; it goes out on channel ${mailChannel(db) ?? "(unknown)"}`,
+      ].join("\n");
+    },
+    market_candidates: () => {
+      const leads = records(fact(db, "leads"));
+      return leads.length ? leads.map(l => JSON.stringify(l)).join("\n") : "(no market leads read yet)";
+    },
     offer: () => {
       const s = session();
-      const market = s?.products ? `market products in this run: ${s.products}` : "";
+      const priced = (JSON.parse(s?.products ?? "[]") as unknown[]).filter((x): x is string => typeof x === "string")
+        .map(p => `${p}: ${marketPrice(db, p) ? `pilot ${marketPrice(db, p)! / 100} USD, set by the owner` : "no price yet: ask the owner before quoting or ordering"}`);
+      const market = priced.length ? `market products in this run:\n${priced.join("\n")}` : "";
       const ours = [...reg().products.values()].map(p => `${p.id} (${p.status}): ${p.name}; price ${p.offer.price.amount} ${p.offer.price.currency}` +
         `${p.offer.approved_on ? "" : ", NOT approved: do not quote"}`).join("\n");
       return [market, ours].filter(Boolean).join("\n");

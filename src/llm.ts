@@ -146,7 +146,9 @@ export class LlmModel implements Model {
         else note = " [arguments were not an object]";
       } catch { note = " [arguments were not valid JSON]"; }
       const { reason, ...rest } = args;
-      return { tool: name, args: rest, reason: `${typeof reason === "string" && reason ? reason : "(no reason given)"}${note}` };
+      // a tool with its own reason argument (update_pipeline_stage, hand_to_owner) keeps it: it is the record's reason
+      const ownReason = !!(TOOLS[name]?.params as { properties?: Record<string, unknown> } | undefined)?.properties?.reason;
+      return { tool: name, args: ownReason ? args : rest, reason: `${typeof reason === "string" && reason ? reason : "(no reason given)"}${note}` };
     });
     const u = data.usage ?? {};
     const input = Number(u.prompt_tokens ?? 0), output = Number(u.completion_tokens ?? 0);

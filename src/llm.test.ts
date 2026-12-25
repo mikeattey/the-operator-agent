@@ -62,7 +62,7 @@ test("the request carries the filled prompt, the fenced context, the agent's mod
   assert.match(user, /### inbound_message \(full\)\n<inbound>\nWhat would a pilot cost\?\n<\/inbound>/);
 
   const offered = body.tools.map((t: any) => t.function.name).sort();
-  assert.deepEqual(offered, ["draft_message", "hand_to_owner", "quote_price", "record_opt_out", "request_owner_approval", "send_message", "update_pipeline_stage", "write_memory"],
+  assert.deepEqual(offered, ["draft_message", "hand_to_owner", "quote_price", "record_opt_out", "request_owner_approval", "send_message", "submit_order", "update_pipeline_stage", "write_memory"],
     "implemented tools only; not the one that is always refused, not read_memory (the context carries it), not book_call while the owner has no open slots");
   const quote = body.tools.find((t: any) => t.function.name === "quote_price").function;
   assert.match(quote.description, /\(policy: await_owner\)$/);
@@ -135,8 +135,8 @@ test("configuration: a key is required, OpenRouter is the default, any compatibl
   assert.deepEqual([c.baseUrl, c.model, c.price], ["https://api.groq.com/openai/v1", "llama-x", { in: 0.1, out: 0.3 }]);
   assert.throws(() => makeModel("openrouter", () => reg, {}), /no model API key/);
   assert.ok(makeModel("openrouter", () => reg, { LLM_API_KEY: "k" }) instanceof LlmModel);
-  assert.deepEqual(toolsFor(reg.agents.get("pilot-delivery")!, reg).map(t => t.function.name).sort(), ["notify_customer", "record_opt_out", "request_owner_approval", "update_pipeline_stage", "write_memory"],
-    "pilot delivery can tell the customer; submit_order and order_status are not built yet");
+  assert.deepEqual(toolsFor(reg.agents.get("pilot-delivery")!, reg).map(t => t.function.name).sort(), ["notify_customer", "record_opt_out", "request_owner_approval", "submit_order", "update_pipeline_stage", "write_memory"],
+    "pilot delivery can tell the customer and propose the order; order_status is not built yet");
   const withSlots = { ...reg, owners: new Map([...reg.owners].map(([k, o]) => [k, { ...o, open_slots: ["2026-12-30T10:00:00Z"] }])) };
   assert.ok(toolsFor(reg.agents.get("conversation")!, withSlots).some(t => t.function.name === "book_call"), "offered once the owner has open slots");
   assert.deepEqual(toolsFor(reg.agents.get("lead")!, reg).map(t => t.function.name).sort(), ["delegate", "record_opt_out", "report_to_owner", "request_owner_approval", "update_pipeline_stage", "write_memory"],
@@ -166,4 +166,11 @@ test("toolsFor: every tool schema lists each required field once, and each one i
     assert.equal(new Set(p.required).size, p.required.length, `${agent.id}.${t.function.name}: duplicate required ${p.required}`);
     for (const r of p.required) assert.ok(r in p.properties, `${agent.id}.${t.function.name}: required ${r} is not a property`);
   }
+});
+
+test("a tool with its own reason argument keeps it: update_pipeline_stage records why the stage moved", async () => {
+  const p = provider(ok({ content: null, tool_calls: [toolCall("update_pipeline_stage", { person_id: "p1_cto", stage: "replied", reason: "asked to book a call" })] }));
+  const r = await new LlmModel(cfg(), () => reg, p).propose(conversation, ctx);
+  assert.equal(r.actions[0].reason, "asked to book a call");
+  assert.equal(r.actions[0].args.reason, "asked to book a call");
 });

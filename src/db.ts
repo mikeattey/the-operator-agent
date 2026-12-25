@@ -65,6 +65,12 @@ CREATE TABLE IF NOT EXISTS world_sync (         -- the action log is the outbox:
   attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS world_refs (         -- our approval id <-> the world's approval request
   approval_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, world_id TEXT, world_tool TEXT, state TEXT NOT NULL, error TEXT, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS world_facts (        -- what the market world says, read at connect and refreshed: leads, slots, policies
+  run_id TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (run_id, name));
+CREATE TABLE IF NOT EXISTS market_prices (      -- a market product's price, set by the owner (owner.changed); quotes are checked against it
+  product_id TEXT PRIMARY KEY, price_cents INTEGER NOT NULL, source TEXT NOT NULL, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS owner_changes (      -- owner.changed events, to be applied in the market world's CRM
+  event_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, error TEXT, at TEXT NOT NULL);
 `;
 
 export class Db {

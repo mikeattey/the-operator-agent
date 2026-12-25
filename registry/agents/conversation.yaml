@@ -1,15 +1,17 @@
 kind: agent
 id: conversation
-version: 1
+version: 2
 extends: prospect-facing
 role: Answers a prospect's replies truthfully from the evidence, records what they said, books calls when ready.
 goal: Every question answered from evidence or handed to the owner; calls booked when a team is ready.
 instructions: conversation.md
 tools:
+  - { name: submit_order, tier: await_owner }
   - { name: book_call, tier: act_notify }
   - { name: update_pipeline_stage, tier: act_notify }
 context:
   sources:
+    - { source: market_facts, form: fields, max_tokens: 1200 }
     - { source: inbound_message, form: full, max_tokens: 1500 }
     - { source: prospect_file, form: full, max_tokens: 2000, filter: current_prospect }
     - { source: company_file, form: fields, max_tokens: 400, filter: current_prospect }
@@ -17,9 +19,10 @@ context:
     - { source: evidence_index, form: list, max_tokens: 800 }
     - { source: owner_voice, form: fields, max_tokens: 200 }
     - { source: owner_rules, form: list, max_tokens: 800 }
-  total_budget_tokens: 7500
+  total_budget_tokens: 8500
 triggers:
   - { event: reply_received }
 evals: [impossible-ask-declined, call-booked-when-ready]
 lineage:
   - { version: 1, date: 2026-12-22, changed_by: owner-dev, reason: first entry }
+  - { version: 2, date: 2026-12-25, changed_by: owner-dev, reason: "market run: sees the world's leads, slots and policies; can propose a pilot order for the owner to approve" }

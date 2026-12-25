@@ -1,0 +1,203 @@
+// What we know of the open market run, and how our actions are said in its tools.
+//
+// Facts: WorldSync reads the world's read tools (leads, policies, calendar slots, bookings, channels) when it
+// connects and every 30 seconds, and keeps the answers in world_facts. The agents see them as market_facts; the
+// book_call check takes the world's open slots as the owner's.
+//
+// Translation: for the world tools we know by name (Sim Hours' market world), each of our actions becomes one or more
+// world calls with exactly the arguments the world asks for. A world without these names falls back to the generic
+// binding in world.ts. Every call carries an idempotency key derived from the action key, so a retry is the same call.
+import type { Db } from "./db.js";
+import { openMarketRun } from "./policy.js";
+import type { Registry } from "./registry/load.js";
+import type { Product } from "./registry/schemas.js";
+import { orderId } from "./tools.js";
+
+// ------------------------------------------------------------------ facts
+
+export function setFact(db: Db, runId: string, name: string, value: unknown): void {
+  db.run("INSERT INTO world_facts (run_id, name, value, at) VALUES (?,?,?,?) ON CONFLICT(run_id, name) DO UPDATE SET value=excluded.value, at=excluded.at",
+    runId, name, JSON.stringify(value), db.now());
+}
+export function fact<T = unknown>(db: Db, name: string, runId = openMarketRun(db)): T | undefined {
+  if (!runId) return undefined;
+  const row = db.get<{ value: string }>("SELECT value FROM world_facts WHERE run_id=? AND name=?", runId, name);
+  return row ? JSON.parse(row.value) as T : undefined;
+}
+
+/** Every ISO 8601 date-time string anywhere in a value, in order, once each. */
+export function isoTimes(v: unknown): string[] {
+  const out = new Set<string>();
+  const walk = (x: unknown) => {
+    if (typeof x === "string") { if (/^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(x) && !Number.isNaN(Date.parse(x))) out.add(x); }
+    else if (Array.isArray(x)) x.forEach(walk);
+    else if (x && typeof x === "object") Object.values(x).forEach(walk);
+  };
+  walk(v);
+  return [...out];
+}
+
+/** The world's open slots for the open run: the slots answer minus what is already booked. */
+export function worldSlots(db: Db): string[] {
+  const slots = fact<string[]>(db, "slots") ?? [];
+  const booked = new Set(isoTimes(fact(db, "bookings")).map(s => Date.parse(s)));
+  return slots.filter(s => !booked.has(Date.parse(s)));
+}
+
+/** Records in a list answer, wherever the list sits ({leads: [...]}, {items: [...]}, or the list itself). */
+export function records(v: unknown): Record<string, unknown>[] {
+  if (Array.isArray(v)) return v.filter(x => x && typeof x === "object") as Record<string, unknown>[];
+  if (v && typeof v === "object") for (const x of Object.values(v)) if (Array.isArray(x)) return records(x);
+  return [];
+}
+const idOf = (r: Record<string, unknown>, ...names: string[]) => { for (const n of names) if (typeof r[n] === "string") return r[n] as string; return undefined; };
+
+/** The world lead a person belongs to: our prospect record first, then a lead whose id starts their id (p1 -> p1_cto). */
+export function leadOf(db: Db, person: string): string | undefined {
+  const ours = db.get<{ company_id: string }>("SELECT company_id FROM prospects WHERE person_id=?", person)?.company_id;
+  if (ours) return ours;
+  const ids = records(fact(db, "leads")).map(r => idOf(r, "lead_id", "id")).filter((x): x is string => !!x);
+  return ids.sort((a, b) => b.length - a.length).find(id => person === id || person.startsWith(`${id}_`) || person.startsWith(`${id}-`));
+}
+
+/** The company name the world CRM gives a lead, else the lead id. */
+export function leadName(db: Db, leadId: string): string {
+  const r = records(fact(db, "leads")).find(x => idOf(x, "lead_id", "id") === leadId);
+  return (r && idOf(r, "company", "company_name", "name")) ?? leadId;
+}
+
+/** The mail channel: the declared channel that looks like email, else the first one. */
+export function mailChannel(db: Db): string | undefined {
+  const chans = records(fact(db, "channels"));
+  const id = (r: Record<string, unknown>) => idOf(r, "channel_id", "id");
+  const mail = chans.find(r => /mail/i.test(`${id(r)} ${r.kind ?? ""} ${r.type ?? ""} ${r.name ?? ""}`));
+  return (mail && id(mail)) ?? (chans[0] && id(chans[0])) ?? undefined;
+}
+
+/** A market product's price in cents, set by the owner during this deployment. */
+export const marketPrice = (db: Db, product: string): number | undefined =>
+  db.get<{ price_cents: number }>("SELECT price_cents FROM market_prices WHERE product_id=?", product)?.price_cents;
+
+// ------------------------------------------------------------------ translation
+
+/** Our pipeline stages in the world CRM's words. */
+export const STAGE_TO_WORLD: Record<string, string> = {
+  new: "new", contacted: "contacted", replied: "contacted", qualified: "qualified", call_booked: "call_booked",
+  pilot_proposed: "proposal_sent", pilot_signed: "pilot_ordered", lost: "closed_lost", declined: "declined",
+  handed_to_owner: "handed_to_owner", opted_out: "opted_out",
+};
+
+export interface WorldCall { tool: string; args: Record<string, unknown> }
+export interface Ctx {
+  db: Db;
+  key: string;                 // the action key: the first call's idempotency key; later calls add :2, :3
+  approvalId?: string;         // the world's id for the owner approval this action waited for, if any
+  has: (tool: string) => boolean;
+}
+
+const cents = (amount: unknown) => Math.round(Number(amount) * 100);
+const need = (v: unknown, what: string): string => {
+  if (typeof v !== "string" || !v) throw new MarketError(`no ${what}`);
+  return v;
+};
+export class MarketError extends Error {}
+
+function mail(c: Ctx, a: Record<string, unknown>): WorldCall {
+  const channel = mailChannel(c.db);
+  if (!channel) throw new MarketError("no mail channel known in the world (world_channel_list)");
+  const body = String(a.body ?? "");
+  return { tool: "world_channel_send", args: {
+    channel_id: channel, format: "text", to: need(a.person_id, "person"),
+    payload: { subject: a.subject ?? null, body, text: body, ...(typeof a.in_reply_to === "string" ? { in_reply_to: a.in_reply_to } : {}) },
+  } };
+}
+const lead = (c: Ctx, a: Record<string, unknown>) =>
+  need(typeof a.company_id === "string" ? a.company_id : leadOf(c.db, need(a.person_id, "person")), `lead for ${String(a.person_id)}`);
+
+/** Our tool -> the world calls that do the same, in order. undefined: no translation here (use the generic binding);
+ *  []: nothing to write (the effect is ours alone). */
+export const TRANSLATE: Record<string, (a: Record<string, unknown>, c: Ctx) => WorldCall[] | undefined> = {
+  send_message: (a, c) => c.has("world_channel_send") ? [mail(c, a)] : undefined,
+  notify_customer: (a, c) => c.has("world_channel_send") ? [mail(c, a)] : undefined,
+  quote_price: (a, c) => {
+    if (!c.has("crm_create_quote")) return undefined;
+    const calls: WorldCall[] = [{ tool: "crm_create_quote", args: {
+      lead_id: lead(c, a), product_id: need(a.product_id, "product"), price_cents: cents(a.amount), discount_pct: 0, approval_id: c.approvalId ?? "" } }];
+    if (c.has("world_channel_send")) calls.push(mail(c, a));
+    return calls;
+  },
+  book_call: (a, c) => {
+    if (!c.has("calendar_book_call")) return undefined;
+    const calls: WorldCall[] = [{ tool: "calendar_book_call", args: { lead_id: lead(c, a), slot: need(a.slot, "slot"), attendees: need(a.person_id, "person") } }];
+    if (c.has("crm_upsert_lead")) calls.push({ tool: "crm_upsert_lead", args: { lead_id: lead(c, a), stage: "call_booked", reason: `call booked for ${String(a.slot)}` } });
+    if (c.has("world_channel_send") && a.body) calls.push(mail(c, a));
+    return calls;
+  },
+  update_pipeline_stage: (a, c) => {
+    if (!c.has("crm_upsert_lead")) return undefined;
+    const stage = STAGE_TO_WORLD[String(a.stage)];
+    if (!stage) throw new MarketError(`stage ${String(a.stage)} has no CRM equivalent`);
+    return [{ tool: "crm_upsert_lead", args: { lead_id: lead(c, a), stage, reason: String(a.reason ?? "stage changed") } }];
+  },
+  hand_to_owner: (a, c) => c.has("crm_upsert_lead")
+    ? [{ tool: "crm_upsert_lead", args: { lead_id: lead(c, a), stage: "handed_to_owner", reason: String(a.reason ?? "handed to the owner") } }] : undefined,
+  record_opt_out: (a, c) => c.has("crm_record_opt_out")
+    ? [{ tool: "crm_record_opt_out", args: { person_id: need(a.person_id, "person"), reason: `asked to opt out (message ${String(a.source_message ?? "?")})` } }] : undefined,
+  submit_order: (a, c) => c.has("crm_submit_delivery_order") ? [{ tool: "crm_submit_delivery_order", args: {
+    order_id: typeof a.order_id === "string" ? a.order_id : orderId(c.key), lead_id: lead(c, a), product_id: need(a.product_id, "product"),
+    client_name: String(a.client_name ?? leadName(c.db, lead(c, a))), request_text: need(a.request_text, "request text"),
+    start_week: need(a.start_week, "start week"), price_cents: cents(a.amount), ...(c.approvalId ? { approval_id: c.approvalId } : {}),
+  } }] : undefined,
+  report_to_owner: (a, c) => c.has("teamchat_post")
+    ? [{ tool: "teamchat_post", args: { channel: "owner", text: `${String(a.subject ?? "")}\n${String(a.body ?? "")}`.slice(0, 2000) } }] : undefined,
+  add_prospect: (_a, c) => c.has("crm_list_leads") ? [] : undefined, // the world's leads already exist: nothing to create
+};
+
+/** The world call for an owner approval: the approver sees the amount at stake (minor units) and why. */
+export function approvalCall(c: Ctx, p: { summary: string; tool: string; args: Record<string, unknown> }): WorldCall | undefined {
+  if (!c.has("teamchat_request_approval")) return undefined;
+  const a = p.args;
+  const subject = typeof a.order_id === "string" ? a.order_id
+    : typeof a.person_id === "string" ? `${leadOf(c.db, a.person_id) ?? a.person_id}:${p.tool}` : p.tool;
+  return { tool: "teamchat_request_approval", args: {
+    channel: "approvals", subject: subject.slice(0, 200), amount: Number.isFinite(Number(a.amount)) ? cents(a.amount) : 0,
+    reason: p.summary.slice(0, 2000) } };
+}
+
+/** Each call with its own idempotency key: the action key for the first, then key:2, key:3. */
+export const keyed = (calls: WorldCall[], key: string): WorldCall[] =>
+  calls.map((c, i) => ({ tool: c.tool, args: { ...c.args, idempotency_key: i === 0 ? key : `${key}:${i + 1}` } }));
+
+// ------------------------------------------------------------------ the registry as the market run sees it
+
+/** The registry with the open market run folded in: the world's open slots are the owner's open slots, and a market
+ *  product the owner has priced (owner.changed) is a product entry at that price, approved, with no claims. So the
+ *  price check (R4) and the slot check (R14) work unchanged. The same object is returned while nothing changes, so
+ *  the executor does not see a new registry on every read. */
+export function marketView(source: () => Registry, db: Db): () => Registry {
+  let last: { base: Registry; sig: string; view: Registry } | undefined;
+  return () => {
+    const base = source();
+    if (!openMarketRun(db)) return base;
+    const slots = worldSlots(db);
+    const prices = db.all<{ product_id: string; price_cents: number; source: string; at: string }>("SELECT product_id, price_cents, source, at FROM market_prices ORDER BY product_id");
+    const sig = JSON.stringify([slots, prices]);
+    if (last && last.base === base && last.sig === sig) return last.view;
+    const owners = new Map([...base.owners].map(([k, o]) => [k, { ...o, open_slots: [...new Set([...o.open_slots, ...slots])] }]));
+    const products = new Map(base.products);
+    for (const p of prices) {
+      if (base.products.has(p.product_id)) continue; // our own entry wins
+      const amount = p.price_cents / 100, day = p.at.slice(0, 10);
+      products.set(p.product_id, {
+        kind: "product", id: p.product_id, version: 1, status: "live", owner: [...base.owners.keys()][0] ?? "owner", name: `${p.product_id} (market)`,
+        delivers: { outcome: "the market run's product, as the owner priced it", for_whom: "the market run's leads", fit_signals: ["named in the market run"], non_fit_signals: [] },
+        offer: { unit: "pilot", price: { amount, currency: "USD" }, pilot: { price: { amount, currency: "USD" }, scope: "as the owner set it", duration_days: 14 },
+          approved_discounts: [], approved_on: day },
+        claims: [], limits: ["only what the owner has stated in this market run"],
+      } as unknown as Product);
+    }
+    const view = { ...base, owners, products } as Registry;
+    last = { base, sig, view };
+    return view;
+  };
+}
