@@ -86,8 +86,9 @@ export function toolsFor(agent: Agent, reg: Registry, tools: Record<string, Tool
           description: `${describe(t.name)} (policy: ${effectiveTier(reg, agent.id, t.name)})`,
           parameters: {
             ...params,
-            properties: { ...params.properties, reason: { type: "string", description: "why you propose this, in one sentence" } },
-            required: [...(params.required ?? []), "reason"],
+            // A tool may have its own reason field; keep it, and list reason once: Anthropic refuses duplicate required names.
+            properties: { reason: { type: "string", description: "why you propose this, in one sentence" }, ...params.properties },
+            required: [...new Set([...(params.required ?? []), "reason"])],
           },
         },
       };

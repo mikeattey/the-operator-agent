@@ -157,3 +157,13 @@ test("end to end: the model's proposal goes through the policy check and waits f
   const m = tracer.records.find(r => r.step === "model")!;
   assert.deepEqual(m.model, { name: "anthropic/claude-sonnet-5.5", input_tokens: 1200, output_tokens: 80, cost_usd: 0.0042 });
 });
+
+test("toolsFor: every tool schema lists each required field once, and each one is a property (Anthropic refuses otherwise)", () => {
+  const reg = loadRegistry(resolve(import.meta.dirname, ".."));
+  const withSlots = { ...reg, owners: new Map([...reg.owners].map(([k, o]) => [k, { ...o, open_slots: ["2026-12-30T10:00:00Z"] }])) };
+  for (const agent of reg.agents.values()) for (const t of toolsFor(agent, withSlots)) {
+    const p = t.function.parameters as { properties: Record<string, unknown>; required: string[] };
+    assert.equal(new Set(p.required).size, p.required.length, `${agent.id}.${t.function.name}: duplicate required ${p.required}`);
+    for (const r of p.required) assert.ok(r in p.properties, `${agent.id}.${t.function.name}: required ${r} is not a property`);
+  }
+});
