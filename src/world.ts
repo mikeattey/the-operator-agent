@@ -73,8 +73,12 @@ export function bind(ours: string, tools: WorldTool[]): WorldTool | undefined {
 export interface Source { key: string; args: Record<string, unknown>; title?: string; text?: string; email?: string; company?: string }
 
 /** Where each world argument comes from, by its name. Our own argument of the same name wins. */
+const KEY_FIELD = /^(idempotency[_-]?key|client[_-]?ref|request[_-]?key|dedupe[_-]?key|external[_-]?id)$/i;
+/** Does the world tool take an idempotency key? Without one, a retry after a failure could do the thing twice. */
+export const takesKey = (t: WorldTool) => Object.keys(t.inputSchema?.properties ?? {}).some(n => KEY_FIELD.test(n));
+
 const FROM: [RegExp, (s: Source) => unknown][] = [
-  [/^(idempotency[_-]?key|client[_-]?ref|request[_-]?key|dedupe[_-]?key|external[_-]?id)$/i, s => s.key],
+  [KEY_FIELD, s => s.key],
   [/^(to|recipients?|to[_-]?(email|address)|email|address|attendees?|participants?|invitees?|guests?)$/i, s => s.args.to ?? s.email],
   [/^(person[_-]?id|prospect[_-]?id|contact[_-]?id|lead[_-]?id|persona[_-]?id)$/i, s => s.args.person_id],
   [/^(company[_-]?id|account[_-]?id|company)$/i, s => s.args.company_id ?? s.company],
@@ -217,7 +221,8 @@ export class WorldSync {
       const args = JSON.parse(r.args) as Record<string, unknown>;
       const title = `${r.agent_id} wants to ${r.tool}`;
       try {
-        const out = await callWorld(conn, tool.name, buildArgs(tool, { key: r.approval_id, args: { ...args, body: undefined, subject: undefined }, title, text: r.summary }), this.o.callOptions);
+        const out = await callWorld(conn, tool.name, buildArgs(tool, { key: r.approval_id, args: { ...args, body: undefined, subject: undefined }, title, text: r.summary }),
+          takesKey(tool) ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 });
         mark("sent", idOf(out), null); n++;
       } catch (e) {
         mark("failed", null, (e as Error).message);
@@ -251,9 +256,18 @@ export class WorldSync {
       let args: Record<string, unknown>;
       try { args = buildArgs(tool, { key: r.action_key, args: JSON.parse(r.args) }); }
       catch (e) { mark("unbound", undefined, (e as Error).message); this.tellOnce(`args:${r.tool}`, `World tool ${tool.name}: ${(e as Error).message}. Those actions stay local until the binding is fixed.`); continue; }
+      const keyed = takesKey(tool);
       try {
-        mark("sent", await callWorld(conn, tool.name, args, this.o.callOptions), null); n++;
+        // a tool with no idempotency key is called once: after a failure it may still have happened (a 503 after the
+        // booking was made), so it is never retried blind; the owner checks the world's state instead
+        mark("sent", await callWorld(conn, tool.name, args, keyed ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 }), null); n++;
       } catch (e) {
+        if (!keyed) {
+          mark("failed", undefined, (e as Error).message);
+          db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", `world:${r.action_key}`,
+            `${r.tool} (${r.action_key}) failed in the market world (${(e as Error).message}). ${tool.name} takes no idempotency key, so it was not retried: it may or may not have happened. Check the world before doing it again.`, db.now());
+          continue;
+        }
         const max = this.o.maxAttempts ?? 5;
         if (attempts >= max) {
           mark("failed", undefined, (e as Error).message);

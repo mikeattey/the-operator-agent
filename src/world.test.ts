@@ -168,3 +168,17 @@ test("a mail from the market with a company records the person as a prospect", (
   const p = JSON.parse(db.get<{ payload: string }>("SELECT payload FROM events WHERE kind='reply_received'")!.payload);
   assert.equal(p.email, "dag@halden.example");
 });
+
+test("a world tool with no idempotency key is called once: after a failure the owner checks instead of a blind retry", async () => {
+  const noKey: WorldTool = { name: "calendar_book", inputSchema: { properties: { attendees: { type: "array" }, start_time: { type: "string" } }, required: ["start_time"] } };
+  const world = new FakeWorld([noKey, ...TOOLS.filter(t => t.name !== "calendar_book")]);
+  world.fail.calendar_book = ["503 unavailable", "503 unavailable"];
+  const { sync, open, action, notices, db } = setup(world);
+  open();
+  action("call:maya:2026-12-15T10:00:00.000Z", "book_call", { person_id: "maya", to: "maya@fenwick.example", slot: "2026-12-15T10:00:00Z" });
+  await sync.tick();
+  await sync.tick();
+  assert.equal(world.calls.filter(c => c.name === "calendar_book").length, 1, "called once, never retried");
+  assert.equal(db.get<{ state: string }>("SELECT state FROM world_sync")!.state, "failed");
+  assert.match(notices().at(-1)!.text, /takes no idempotency key, so it was not retried: it may or may not have happened/);
+});
