@@ -405,3 +405,18 @@ test("run 8: a refused stage write does not hold back the customer's invitation;
   setFact(db, "run-m", "world_stages", { p1: "call_booked", p2: "handed_to_owner" });
   assert.equal(worldStage(db, "run-m", "p2"), "handed_to_owner", "an end state we wrote stands over an older listing");
 });
+
+test("run 9: the guard holds for a person not yet in our prospects; a stage the CRM refuses is noted, not retried with the calls before it", async () => {
+  const { db, reg, sync, world, action, calls } = setup();
+  await sync.tick();
+  assert.equal(decide(reg(), db, "lead", "record_opt_out", { person_id: "p3_sec", source_message: "askp:p3" }).tier, "never",
+    "run 9: P2 was not in prospects yet and her opt-out went through");
+  const call = world.callTool.bind(world);
+  world.callTool = async (name: string, args: Record<string, unknown>) =>
+    name === "crm_upsert_lead" ? err("invalid_stage_transition") : call(name, args);
+  action("call:p1_cto:p-d1-1000", "book_call", { person_id: "p1_cto", to: "p1_cto", slot: "p-d1-1000", subject: "Call", body: "Booked." });
+  await sync.tick(); await sync.tick(); await sync.tick();
+  assert.equal(calls("calendar_book_call").length, 1, "the booking is not repeated for the refused stage after it");
+  assert.equal(db.get<{ state: string }>("SELECT state FROM world_sync WHERE action_key='call:p1_cto:p-d1-1000'")!.state, "sent");
+  assert.ok(db.get("SELECT 1 FROM owner_notices WHERE text LIKE '%refused stage%'"), "the owner is told");
+});

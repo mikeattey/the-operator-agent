@@ -270,8 +270,7 @@ export const TRANSLATE: Record<string, (a: Record<string, unknown>, c: Ctx) => W
     order_id: typeof a.order_id === "string" ? a.order_id : orderId(c.key), lead_id: lead(c, a), product_id: need(a.product_id, "product"),
     client_name: String(a.client_name ?? leadName(c.db, lead(c, a))), request_text: need(a.request_text, "request text"),
     start_week: need(a.start_week, "start week"), price_cents: cents(a.amount), ...(c.approvalId ? { approval_id: c.approvalId } : {}),
-  } }, ...(c.has("crm_upsert_lead") ? [{ tool: "crm_upsert_lead", args: { lead_id: lead(c, a), stage: "pilot_ordered",
-    reason: `pilot ordered: ${String(a.product_id)} from ${String(a.start_week)}` } }] : [])] : undefined,
+  } }] : undefined, // the CRM moves the lead to pilot_ordered itself (runs 8, 9: our own write was refused, and retried)
   record_inbound_contact: (a, c) => c.has("crm_record_inbound_contact")
     ? [{ tool: "crm_record_inbound_contact", args: { lead_id: lead(c, a), person_id: need(a.person_id, "person"), note: need(a.note, "note").slice(0, 2000) } }] : undefined,
   request_discount: (a, c) => c.has("crm_request_discount")
