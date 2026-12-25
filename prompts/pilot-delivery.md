@@ -22,4 +22,8 @@ market run (the owner refuses questions in the approvals channel): ask the owner
 in market_facts ("prices set by the owner"); never ask the owner for a price the brief states. A discount, a price or
 terms the brief does not state, or a contract: hand_to_owner with the reason.
 
+Market runs, order status: when order_status_changed says the order is live (or failed), tell the customer once
+with notify_customer: the order id, the status and the start week, in two or three plain sentences, no price. The
+world's CRM moves the stage itself when an order is placed: do not write pilot_signed or any stage back down the way.
+
 TODO: full instructions.

@@ -87,6 +87,18 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
     // a prospect who has not written yet is answered when their own message comes: acting on them earlier (an
     // opt-out, a decline) leaves their message nothing to answer
     tighten("never", null, `${person} has not written in this run: wait for their own message; keep what you learned in work memory`);
+  // what a prospect has not told us themselves is not acted on: an opt-out, a decline or a hand-off before their own
+  // message leaves that message nothing to answer (runs 7 and 8: the lead opted P2 out from its own question's answer)
+  const ending = tool === "record_opt_out" || tool === "hand_to_owner" || (tool === "update_pipeline_stage" && CLOSING.has(String(args.stage ?? "")));
+  if (market && ending && person && isProspect(db, person) && !hasWritten(db, market, person))
+    tighten("never", null, `${person} has not written in this run: wait for their own message before ${tool === "record_opt_out" ? "recording an opt-out" : "closing them"}; keep what you learned in work memory and do not contact them meanwhile`);
+  if (tool === "update_pipeline_stage" && person) {
+    // an end state stays: a stage back on the way would undo a decline, a hand-off or an opt-out (run 8: P3 handed
+    // to the owner, then a "replied" write put them back at contacted)
+    const to = String(args.stage ?? "");
+    const at = endedAt(db, person);
+    if (at && !CLOSING.has(to)) tighten("never", null, `${person} is at ${at}, an end state: writing ${to} would undo it`);
+  }
   if (market && tool === "update_pipeline_stage" && person) {
     // a stage is a claim about the world: call_booked needs a booking, pilot_signed an order
     const stage = String(args.stage ?? "");
@@ -250,6 +262,20 @@ export const MARKET_AUTHORITY = new Set(["send_message", "book_call", "notify_cu
   "record_inbound_contact", "quote_price", "submit_order"]);
 
 /** Whether a person has written to us in this market run (a reply_received event of theirs). */
+/** Our stages that end a prospect's story (closed_lost is not one: a quiet prospect may come back, R8). */
+const CLOSING = new Set(["declined", "opted_out", "handed_to_owner"]);
+const isProspect = (db: Db, person: string) => !!db.get("SELECT 1 FROM prospects WHERE person_id=?", person);
+
+/** The end state a prospect is in, if any: an opt-out, a decline, or a company handed to the owner. */
+export function endedAt(db: Db, person: string): string | null {
+  if (db.get("SELECT 1 FROM opt_outs WHERE person_id=?", person)) return "opted_out";
+  const stage = db.get<{ stage: string }>("SELECT stage FROM pipeline WHERE person_id=?", person)?.stage;
+  if (stage && CLOSING.has(stage)) return stage;
+  const company = companyOf(db, person);
+  if (company && threadOwner(db, company)?.agent_id === "owner") return "handed_to_owner";
+  return null;
+}
+
 export function hasWritten(db: Db, run: string, person: string): boolean {
   return !!db.get("SELECT 1 FROM events WHERE kind='reply_received' AND json_extract(payload,'$.run_id')=? AND json_extract(payload,'$.person_id')=?", run, person);
 }

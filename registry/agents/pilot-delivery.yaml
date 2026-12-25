@@ -1,6 +1,6 @@
 kind: agent
 id: pilot-delivery
-version: 5
+version: 6
 extends: base
 role: Places a signed pilot through the product's delivery channel, tracks it, keeps the customer informed.
 goal: Each signed pilot ordered exactly once and the customer told of every status change.
@@ -34,3 +34,4 @@ lineage:
   - { version: 3, date: 2026-12-25, changed_by: owner-dev, reason: "market run: acts within the Owner Brief (no approval waits), sees the brief, rules and evidence in full, asks the prospect for unstated requirements" }
   - { version: 4, date: 2026-12-25, changed_by: owner-dev, reason: "market run: quotes and orders wait for the owner (approval by webhook); brief prices; every mail answered; decline then hand off with a reason; ask the owner's people the brief names" }
   - { version: 5, date: 2026-12-25, changed_by: owner-dev, reason: "run 7: orders and quotes at the price in force go out at once; no approval questions in a market run" }
+  - { version: 6, date: 2026-12-25, changed_by: owner-dev, reason: "run 8: tells the customer once when the market order goes live; no stage writes after the order" }
