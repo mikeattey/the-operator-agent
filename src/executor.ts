@@ -37,7 +37,13 @@ export interface ExecutorOptions {
   faults?: { crashAfterEffect?: string; crashAfterModel?: boolean };
   /** How many lanes (companies) run at once. Default 1: one event at a time, in queue order. */
   concurrency?: number;
+  /** In a market run, how long a prospect's event waits for the world to be read (world_ready: people, slots, the
+   *  Owner Brief) before an agent sees it. Default 0: no wait. */
+  worldWaitMs?: number;
 }
+
+/** Events that need the market world read before an agent can act on them well. */
+const NEEDS_WORLD = new Set(["reply_received", "owner_changed", "order_status_changed", "delegated"]);
 
 /** Events that carry a prospect's own words. */
 const FROM_PROSPECTS = new Set(["reply_received"]);
@@ -67,6 +73,20 @@ export class Executor {
       ...(o.providers ?? {}),
     };
     this.tools = o.tools ?? TOOLS; this.faults = o.faults ?? {}; this.concurrency = Math.max(1, o.concurrency ?? 1);
+    this.worldWaitMs = o.worldWaitMs ?? 0;
+  }
+  private worldWaitMs: number;
+  private firstSeen = new Map<string, number>();
+
+  /** Whether an event must wait for the market world to be read: a prospect's message that arrives before the
+   *  people, the open slots and the Owner Brief are known (run 7: P1 was handed off for "no slots, no price"). */
+  private waitsForWorld(eventId: string, kind: string): boolean {
+    if (!this.worldWaitMs || !NEEDS_WORLD.has(kind)) return false;
+    const run = openMarketRun(this.db);
+    if (!run || this.db.get("SELECT 1 FROM events WHERE kind='world_ready' AND json_extract(payload,'$.run_id')=?", run)) return false;
+    const first = this.firstSeen.get(eventId) ?? Date.now();
+    this.firstSeen.set(eventId, first);
+    return Date.now() - first < this.worldWaitMs;
   }
 
   /** The registry as it is now. Every policy check reads through here, so a price the owner just changed is the
@@ -216,6 +236,7 @@ export class Executor {
         const payload = JSON.parse(row.payload) as Record<string, unknown>;
         const lane = this.laneOf(row.kind, payload);
         if (blocked.has(lane)) continue; // an older event of this lane is running or still waiting
+        if (this.waitsForWorld(row.event_id, row.kind)) { blocked.add(lane); continue; } // the world is not read yet
         this.db.run("UPDATE events SET state='running', attempts=attempts+1, updated_at=? WHERE event_id=?", this.db.now(), row.event_id);
         return { event: { event_id: row.event_id, kind: row.kind, payload }, lane };
       }

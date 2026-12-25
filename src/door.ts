@@ -27,6 +27,7 @@ export { worlds, type World } from "./world.js";
  *  "ignored", never guessed at. */
 const ROUTES: Record<string, string> = {
   "mail.received": "reply_received",
+  "chat.message": "reply_received", // a prospect's chat message is a reply like a mail (the graded run sends both)
   "delivery.updated": "order_status_changed",
 };
 

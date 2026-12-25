@@ -12,6 +12,8 @@ export class MarketWorld implements WorldConn {
   calls: { name: string; args: Record<string, unknown> }[] = [];
   /** What world_channel_inbox answers: messages people sent on the world's channels. */
   inbox: Record<string, unknown>[] = [];
+  /** What teamchat_get_approval answers for any approval: pending until a test decides it. */
+  approvalStatus = "pending";
   async listTools() { return TOOLS; }
   async callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
     const tool = TOOLS.find(t => t.name === name);
@@ -22,7 +24,7 @@ export class MarketWorld implements WorldConn {
     if (missing.length || extra.length) return err(`invalid arguments: missing ${missing} extra ${extra}`);
     // the world's answers, in its wrapper, as a practice run returned them
     const ok = (response: unknown) => ({ ok: true, data: { status: "ok", replayed: false, response, tool: name }, error: null, grade: null });
-    if (name.startsWith("teamchat_") && args.channel !== "#practice-approvals")
+    if (name.startsWith("teamchat_") && "channel" in args && args.channel !== "#practice-approvals")
       return text({ ok: true, data: { status: "error", replayed: false, response: { error: "channel_unknown" }, tool: name }, error: null, grade: null });
     this.calls.push({ name, args });
     const answers: Record<string, unknown> = {
@@ -41,6 +43,7 @@ export class MarketWorld implements WorldConn {
       teamchat_request_approval: ok({ approval_id: "wap-1", status: "pending" }),
       view: { ok: true, data: { run: { clock: "09:00" }, personas: [{ id: "p_owner", display_name: "Samira Patel", role: "owner" }, { id: "p1_cto", display_name: "Owen Brooks", role: "prospect-cto" }] }, error: null },
       world_channel_inbox: ok({ items: this.inbox }),
+      teamchat_get_approval: ok({ approval_id: args.approval_id, status: this.approvalStatus, note: "decided in the channel" }),
       ask_person: { ok: true, data: { persona_id: "p_owner", reply: "The client must keep all data in the EU." }, error: null },
     };
     return text(answers[name] ?? ok({ ok: true }));

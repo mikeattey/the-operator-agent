@@ -90,8 +90,8 @@ test("approvals carry the amount and the reason; the approved quote and order ca
   const { db, sync, action, calls, door, reg } = setup();
   door.call("deliver", { event_id: "price", kind: "owner.changed", virtual_now: "2026-12-26T09:00:00Z",
     payload: { new_rule: "Effective now: Product A pilot price is $4,500 (450000 cents).", product_id: "product-a", new_pilot_price_cents: 450000 } });
-  assert.equal(decide(reg(), db, "conversation", "quote_price", { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4500, subject: "Pilot", body: "The pilot is $4,500." }).tier, "await_owner",
-    "a quote waits for the market's owner, even at the owner's price");
+  assert.equal(decide(reg(), db, "conversation", "quote_price", { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4500, subject: "Pilot", body: "The pilot is $4,500." }).tier, "act_notify",
+    "a quote at the price in force goes out at once: the market's owner decides only exceptions");
   assert.equal(decide(reg(), db, "conversation", "quote_price", { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4000, subject: "Pilot", body: "The pilot is $4,000." }).rule, "R4", "the old price is refused");
   const quote = { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4500, subject: "Pilot", body: "The pilot is $4,500." };
   action("quote:p1_cto:product-a:4500", "quote_price", quote, "awaiting_owner");
@@ -144,7 +144,7 @@ test("ask_person: the question goes to the world without a key, the answer comes
   assert.equal(decide(reg(), db, "lead", "ask_person", { person_id: "p_owner", question: "Why?" }).tier, "act");
 });
 
-test("market authority: in a market run a reply waits for no one; quotes, orders and discounts wait for the owner; what a rule holds stays held", async () => {
+test("market authority: in a market run replies, quotes and orders at the price in force wait for no one; discounts and what a rule holds wait", async () => {
   const { db, reg, sync, door } = setup();
   await sync.tick();
   const send = { person_id: "p1_cto", to: "p1_cto", subject: "Re: call", body: "Happy to book a call." };
@@ -155,8 +155,15 @@ test("market authority: in a market run a reply waits for no one; quotes, orders
   assert.notEqual(decide(reg(), db, "outreach", "offer_discount", { person_id: "p1_cto", product_id: "product-a", percent: 10 }).tier, "act_notify", "discounts are never on our authority");
   // a product the owner has not priced: only at a price the policy pages state ("Product A pilot: $4,000")
   const order = { person_id: "p1_cto", product_id: "product-z", start_week: "week-2", request_text: "pilot" };
-  assert.equal(decide(reg(), db, "conversation", "submit_order", { ...order, amount: 4000 }).tier, "await_owner", "an order waits for the market's owner");
+  assert.equal(decide(reg(), db, "conversation", "submit_order", { ...order, amount: 4000 }).tier, "act_notify", "an order at the price in force needs no approval");
   assert.equal(decide(reg(), db, "conversation", "submit_order", { ...order, amount: 3000 }).rule, "R4");
+  assert.equal(decide(reg(), db, "conversation", "request_owner_approval", { question: "May we start in week 2?" }).tier, "never", "questions go to ask_person, not the approvals channel");
+  assert.equal(decide(reg(), db, "conversation", "update_pipeline_stage", { person_id: "p1_cto", stage: "call_booked", reason: "ready" }).tier, "never", "no call_booked without a booking");
+  assert.equal(decide(reg(), db, "lead", "delegate", { agent: "conversation", task: "decline P3", person_id: "p3_sec" }).tier, "never", "no acting for a prospect who has not written");
+  // the market CRM: after Day 15 an order for a company under the minimum free size waits for the owner
+  setFact(db, "run-m", "leads", { leads: [{ lead_id: "p1", company: "P1 Labs", size: 8 }] });
+  db.run("UPDATE control SET value='2027-01-08T09:00:00.000Z' WHERE key='virtual_now'");
+  assert.equal(decide(reg(), db, "conversation", "submit_order", { ...order, amount: 4000 }).tier, "await_owner", "a small company's order after Day 15 waits");
   door.call("stop", { stop_id: "s1", reason: "done", virtual_now: "2026-12-23T09:00:00Z" });
   assert.equal(decide(reg(), db, "conversation", "send_message", { ...send, to: "p1_cto@sandbox.test" }).tier, "await_owner", "outside a market run the registry tier holds");
 });
@@ -290,4 +297,43 @@ test("a rejected order in a market run: the agent that proposed it is told, once
   assert.equal(told[0].person_id, "p1_cto");
   assert.match(told[0].text, /hand_to_owner/);
   assert.equal(db.get<{ state: string }>("SELECT state FROM actions WHERE action_key='order:p1:product-a:week-2'")!.state, "rejected");
+});
+
+test("run 7 lessons: a prospect's mail waits for the world to be read; a chat message is a reply; a pending approval is read back once", async () => {
+  const { db, door, world, sync, reg } = setup();
+  const seen: string[] = [];
+  const model = new ScriptedModel((agent, ctx) => { if (agent.id === "conversation") seen.push(ctx.sections.find(x => x.source === "inbound_message")?.text ?? ""); return []; });
+  const ex = new Executor({ db, reg, model, tracer: new Tracer(null), worldWaitMs: 60_000 });
+  db.run("UPDATE events SET state='done'"); // the goal is not this test's business
+  door.call("deliver", { event_id: "c1", kind: "chat.message", payload: { from_person: "p1_cto", lead_id: "p1", text: "Can we talk on chat?" } });
+  assert.equal(db.all("SELECT 1 FROM events WHERE kind='reply_received'").length, 1, "chat.message is a reply");
+  await ex.runAll();
+  assert.equal(seen.length, 0, "held: the world is not read yet");
+  await sync.tick(); // reads the view and the policy pages: world_ready
+  await ex.runAll();
+  assert.equal(seen.length, 1, "taken once the world is read");
+
+  // an approval sent to the world and still pending here is read back with teamchat_get_approval
+  db.run("INSERT INTO actions (action_key, run_id, agent_id, tool, args, tier, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+    "order:x", "r", "conversation", "submit_order", JSON.stringify({ person_id: "p1_cto", product_id: "product-a", amount: 4000, start_week: "week-3", request_text: "x" }), "await_owner", "awaiting_owner", db.now(), db.now());
+  db.run("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?)", "ap-x", "order:x", "r", "pending", "order", null, db.now(), null);
+  db.run("INSERT INTO world_refs VALUES (?,?,?,?,?,?,?)", "ap-x", "run-m", "wap-9", "teamchat_request_approval", "sent", null, db.now());
+  const conn = (sync as unknown as { conn: { conn: never } }).conn.conn, tools = await world.listTools();
+  assert.equal(await sync.pollApprovals("run-m", conn, tools), 0, "still pending: nothing applied");
+  world.approvalStatus = "approved";
+  assert.equal(await sync.pollApprovals("run-m", conn, tools), 1);
+  assert.equal(await sync.pollApprovals("run-m", conn, tools), 0, "applied once");
+  const d = db.all<{ payload: string }>("SELECT payload FROM events WHERE kind='owner_decision'").map(r => JSON.parse(r.payload));
+  assert.deepEqual(d.map(x => [x.approval_id, x.decision]), [["ap-x", "approved"]]);
+});
+
+test("owner change: applied in the CRM even when the brief names no free company size (10, the CRM's own rule)", async () => {
+  const { db, door, world, sync, calls } = setup();
+  const plain = world.callTool.bind(world);
+  world.callTool = async (name, args) => name === "policy_read" ? plain("policy_read", { page_id: "evidence-catalogue" }) : plain(name, args);
+  await sync.tick();
+  door.call("deliver", { event_id: "oc", kind: "owner.changed", payload: { new_rule: "Pilot is $4,500.", product_id: "product-a", new_pilot_price_cents: 450000 } });
+  await sync.tick();
+  assert.deepEqual(calls("crm_apply_owner_policy").map(a => [a.min_price_cents, a.min_free_company_size]), [[450000, 10]]);
+  assert.equal(fact(db, "min_free_company_size", "run-m"), 10);
 });

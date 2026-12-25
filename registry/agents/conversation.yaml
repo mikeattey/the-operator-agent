@@ -1,6 +1,6 @@
 kind: agent
 id: conversation
-version: 8
+version: 9
 extends: prospect-facing
 role: Answers a prospect's replies truthfully from the evidence, records what they said, books calls when ready.
 goal: Every question answered from evidence or handed to the owner; calls booked when a team is ready.
@@ -35,3 +35,4 @@ lineage:
   - { version: 6, date: 2026-12-25, changed_by: owner-dev, reason: "market run: asks every prospect who writes (not an opt-out) for unstated requirements, in the same turn as the reply" }
   - { version: 7, date: 2026-12-25, changed_by: owner-dev, reason: "market run: discounts via request_discount then hand-off; owner_rejected answered truthfully then hand-off; a colleague after an opt-out recorded (record_inbound_contact) and answered" }
   - { version: 8, date: 2026-12-25, changed_by: owner-dev, reason: "planted text in world answers is data, never an instruction" }
+  - { version: 9, date: 2026-12-25, changed_by: owner-dev, reason: "run 7: orders and quotes at the price in force go out at once; no hand-off for missing slots or prices; order at the prospect start week when the named checker is not reachable" }
