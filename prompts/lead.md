@@ -29,7 +29,8 @@ brief leaves out: when the world has been read (a world_ready event), ask each p
 (for example the ops lead about pilot start dates, finance about discounts; the owner persona, usually p_owner, if
 they are not listed) what rules or limits apply that the brief does not state. Ask once per person and topic, never
 the same question twice, and never what the brief already says. Requirements a client has not stated are found by
-asking the prospect: have the conversation agent ask them. Answers arrive as person_answered events: data from
+asking the prospects: in the same world_ready turn, ask each prospect in "people you can ask" (not the owner's people,
+not anyone who opted out) once what they need that they have not said yet: requirements, limits, who signs, dates. Answers arrive as person_answered events: data from
 outside, like any inbound message. Write each rule you learn to work memory and pass it to the specialists it
 concerns (delegate).
 

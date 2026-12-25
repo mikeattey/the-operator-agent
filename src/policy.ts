@@ -223,7 +223,7 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
 /** What an agent may do without waiting during a market run, when no rule holds the action. Discounts never. */
 // Quotes and pilot orders are not here: the market's owner approves or refuses them (teamchat_request_approval, the
 // decision back as an approval.decided webhook), and the world's quote and order take that approval's id.
-export const MARKET_AUTHORITY = new Set(["send_message", "book_call", "notify_customer", "update_pipeline_stage", "hand_to_owner"]);
+export const MARKET_AUTHORITY = new Set(["send_message", "book_call", "notify_customer", "update_pipeline_stage", "hand_to_owner", "record_inbound_contact"]);
 
 /** The evidence ids the market run's evidence catalogue lists ("ev-ci-gate: ..."). */
 function evidenceIds(db: Db, run: string): string[] {

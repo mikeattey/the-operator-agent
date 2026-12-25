@@ -8,7 +8,7 @@ import { buildContext, instructionSignals, type Event, type Provider } from "./c
 import type { Model, ModelResult, ProposedAction } from "./model.js";
 import { defaultProviders } from "./providers.js";
 import { Memory } from "./memory.js";
-import { companyOf, CONTACTS_PERSON, decide, heldQuote } from "./policy.js";
+import { companyOf, CONTACTS_PERSON, decide, heldQuote, openMarketRun } from "./policy.js";
 import type { Registry } from "./registry/load.js";
 import type { Agent } from "./registry/schemas.js";
 import { TOOLS, type ToolImpl } from "./tools.js";
@@ -465,6 +465,7 @@ export class Executor {
     this.tracer.write({ ...base, agent: action.agent_id, action: { tool: action.tool, key: ap.action_key, tier: action.tier, state: !approved ? "rejected" : blocked ? "refused" : "approved", rule: blocked ? recheck!.rule : null }, reason: `owner ${decision}${blocked ? `; refused at execution: ${recheck!.reason}` : ""}` });
     if (approved && !blocked) this.perform(ap.action_key);
     if (blocked && recheck!.code === "price_changed") this.requestRequote(action, recheck!.reason);
+    if (!approved && openMarketRun(this.db)) this.tellRejected(action, note);
     await this.resumeRun(ap.run_id);
   }
 
@@ -524,6 +525,18 @@ export class Executor {
       text: `Your approved quote was not sent: ${reason}. Write a new quote from the current product entry.` +
         (held ? ` The person already holds a quote at ${held.amount}; your draft goes to the owner, who decides between the two prices.` : ""),
     }, `requote:${action.action_key}`);
+  }
+
+  /** In a market run, a rejected action is not the end of the prospect's thread: the agent that proposed it is told,
+   *  so the person hears the truth and the lead ends in a state the owner can act on (handed to the owner). */
+  private tellRejected(action: ActionRow, note?: string): void {
+    const args = JSON.parse(action.args) as Record<string, unknown>;
+    if (typeof args.person_id !== "string") return;
+    this.ingest("owner_rejected", {
+      agent: action.agent_id, person_id: args.person_id, company_id: args.company_id, rejected_tool: action.tool, rejected_args: args,
+      text: `The owner rejected your ${action.tool} for ${args.person_id}${note ? ` (${note})` : ""}; it was not done. ` +
+        "Tell the person truthfully, without promising it, that this needs the owner, and hand_to_owner with the reason. Do not propose it again.",
+    }, `rejected:${action.action_key}`);
   }
 
   /** Resume a run that was waiting for the owner. */

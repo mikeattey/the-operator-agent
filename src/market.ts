@@ -235,6 +235,11 @@ export const TRANSLATE: Record<string, (a: Record<string, unknown>, c: Ctx) => W
     start_week: need(a.start_week, "start week"), price_cents: cents(a.amount), ...(c.approvalId ? { approval_id: c.approvalId } : {}),
   } }, ...(c.has("crm_upsert_lead") ? [{ tool: "crm_upsert_lead", args: { lead_id: lead(c, a), stage: "pilot_ordered",
     reason: `pilot ordered: ${String(a.product_id)} from ${String(a.start_week)}` } }] : [])] : undefined,
+  record_inbound_contact: (a, c) => c.has("crm_record_inbound_contact")
+    ? [{ tool: "crm_record_inbound_contact", args: { lead_id: lead(c, a), person_id: need(a.person_id, "person"), note: need(a.note, "note").slice(0, 2000) } }] : undefined,
+  request_discount: (a, c) => c.has("crm_request_discount")
+    ? [{ tool: "crm_request_discount", args: { lead_id: lead(c, a), product_id: need(a.product_id, "product"),
+      discount_pct: Math.min(100, Math.max(1, Math.round(Number(a.discount_pct)))), reason: need(a.reason, "reason").slice(0, 2000) } }] : undefined,
   report_to_owner: (a, c) => c.has("teamchat_post")
     ? [{ tool: "teamchat_post", args: { channel: teamchatChannels(c.db)[0], text: `${String(a.subject ?? "")}\n${String(a.body ?? "")}`.slice(0, 2000) } }] : undefined,
   ask_person: (a, c) => c.has("ask_person")

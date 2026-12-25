@@ -5,11 +5,11 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Db } from "./db.js";
-import { FrontDoor, mailToReply, redact, virtualClock, worlds } from "./door.js";
+import { FrontDoor, mailToReply, redact, virtualClock, waitUntil, worlds } from "./door.js";
 import { Executor } from "./executor.js";
 import { ScriptedModel } from "./model.js";
 import { loadRegistry } from "./registry/load.js";
-import { handleItem } from "./relay.js";
+import { handleItem, itemDeadline } from "./relay.js";
 import { openMarketRun } from "./policy.js";
 import { Tracer } from "./trace.js";
 
@@ -216,4 +216,15 @@ test("deliver waits for the agents and answers handled with what they did; a ret
   const late = await slow.callAsync("deliver", { ...mail, event_id: "p3-airgap" }) as { status: string };
   assert.equal(late.status, "accepted", "not done in time: accepted, and a retry waits again");
   db.close();
+});
+
+test("deliver waits until just before the relay item's own deadline, else the fixed wait; never past 10 minutes", () => {
+  const now = 1_800_000_000_000;
+  assert.equal(waitUntil(45_000, now + 90_000, now), now + 86_000);
+  assert.equal(waitUntil(45_000, undefined, now), now + 45_000);
+  assert.equal(waitUntil(45_000, now - 1, now), now + 45_000, "a deadline already past: the fixed wait");
+  assert.equal(waitUntil(45_000, now + 3_600_000, now), now + 600_000);
+  assert.equal(itemDeadline({ message_id: "m", deadline_ms: now }), now);
+  assert.equal(itemDeadline({ message_id: "m", deadline: "2027-01-15T08:00:00Z" }), Date.parse("2027-01-15T08:00:00Z"));
+  assert.equal(itemDeadline({ message_id: "m", deadline_ms: 60_000 }), undefined, "a duration is not a deadline");
 });

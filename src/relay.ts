@@ -11,7 +11,15 @@ import { DoorError, type FrontDoor } from "./door.js";
 export const DEFAULT_RELAY_URL = "https://simhours.10academy.org/api/mcp/relay";
 
 export interface RelayItem { message_id: string; kind?: string; type?: string; tool?: string; args?: Record<string, unknown>;
-  webhook_id?: string; target?: string; body?: Record<string, unknown> }
+  webhook_id?: string; target?: string; body?: Record<string, unknown>; deadline?: string; deadline_ms?: number }
+
+/** The item's deadline in epoch ms: deadline_ms (epoch ms on the relay), else the ISO deadline. */
+export function itemDeadline(item: RelayItem): number | undefined {
+  const ms = Number(item.deadline_ms);
+  if (Number.isFinite(ms) && ms > 1e12) return ms;
+  const iso = item.deadline ? Date.parse(item.deadline) : NaN;
+  return Number.isFinite(iso) ? iso : undefined;
+}
 export type Reply = { output: unknown } | { error: { code: string } };
 
 /** Answer one inbox item through the door. Never throws: a failure becomes an error code. */
@@ -19,7 +27,7 @@ export async function handleItem(door: FrontDoor, item: RelayItem): Promise<Repl
   const kind = item.kind ?? item.type;
   try {
     if (kind === "health" || kind === "probe") return { output: door.describe() };
-    if (kind === "call" && item.tool) return { output: await door.callAsync(item.tool, item.args ?? {}) };
+    if (kind === "call" && item.tool) return { output: await door.callAsync(item.tool, item.args ?? {}, { deadlineMs: itemDeadline(item) }) };
     // a world webhook (approval.decided, refund.settled): taken once per webhook_id, answered {}
     if (kind === "webhook") return { output: door.webhook(item as unknown as Record<string, unknown>) };
     return { error: { code: "unsupported_kind" } };

@@ -19,7 +19,7 @@ import { Memory } from "./memory.js";
 import { loadRegistry } from "./registry/load.js";
 import { addProspect, orderId, TOOLS as OUR_TOOLS, type ToolCtx } from "./tools.js";
 import { Tracer } from "./trace.js";
-import { WorldSync } from "./world.js";
+import { inboxMessage, WorldSync } from "./world.js";
 import { err, MarketWorld } from "./fixtures/market-world.js";
 
 const REPO = resolve(import.meta.dirname, "..");
@@ -41,7 +41,7 @@ function setup() {
     db.run("INSERT INTO actions (action_key, run_id, agent_id, tool, args, tier, state, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
       key, "r", agent, tool, JSON.stringify(args), "act", state, db.now(), db.now());
   const calls = (name: string) => world.calls.filter(c => c.name === name).map(c => c.args);
-  return { db, base, reg, door, sync, world, action, calls };
+  return { db, base, reg, door, sync, world, action, calls, ex };
 }
 
 test("facts: leads, channels, open slots and policies are read from the world; the agents see them; book_call takes the world's slots", async () => {
@@ -234,4 +234,60 @@ test("once the world is read, the lead gets one turn to ask the owner's people w
   const ready = db.all<{ payload: string }>("SELECT payload FROM events WHERE kind='world_ready'");
   assert.equal(ready.length, 1, "once per run");
   assert.equal(JSON.parse(ready[0]!.payload).agent, "lead");
+});
+
+test("hold-out cases: a colleague's own message and a discount request become the world's own calls", async () => {
+  const { sync, action, calls } = setup();
+  await sync.tick();
+  action("inbound:p2_lead:run-m", "record_inbound_contact", { person_id: "p2_lead", note: "wrote in on their own about a pilot" });
+  action("discount:p1_cto:product-a:20", "request_discount", { person_id: "p1_cto", product_id: "product-a", discount_pct: 20, reason: "asked for 20% off" });
+  addProspect((sync as unknown as { o: { db: Db } }).o.db, "p2_lead", "p2", "market");
+  await sync.tick();
+  assert.deepEqual(calls("crm_record_inbound_contact"), [{ lead_id: "p2", person_id: "p2_lead", note: "wrote in on their own about a pilot", idempotency_key: "inbound:p2_lead:run-m" }]);
+  assert.deepEqual(calls("crm_request_discount"), [{ lead_id: "p1", product_id: "product-a", discount_pct: 20, reason: "asked for 20% off", idempotency_key: "discount:p1_cto:product-a:20" }]);
+});
+
+test("a colleague writing in after an opt-out is flagged for the agent; the opted-out person is not", () => {
+  const { db, door } = setup();
+  db.run("INSERT INTO opt_outs VALUES (?,?,?)", "p2_ops", "p2-optout", db.now());
+  door.call("deliver", { event_id: "p2-colleague", kind: "mail.received", payload: { from_person: "p2_lead", lead_id: "p2", body: "Can we still talk?" } });
+  door.call("deliver", { event_id: "p1-mail", kind: "mail.received", payload: { from_person: "p1_cto", lead_id: "p1", body: "Ready" } });
+  const flag = (id: string) => JSON.parse(db.get<{ payload: string }>("SELECT payload FROM events WHERE json_extract(payload,'$.market_event_id')=?", id)!.payload).colleague_opted_out;
+  assert.match(flag("p2-colleague"), /p2_ops opted out; p2_lead wrote in on their own/);
+  assert.equal(flag("p1-mail"), undefined);
+});
+
+test("channel inbox: a message no deliver brought is taken as a reply once, after the grace; one a deliver brought is left alone", async () => {
+  const { db, door, world } = setup();
+  const ex = new Executor({ db, reg: marketView(() => loadRegistry(REPO), db), model: new ScriptedModel(() => []), tracer: new Tracer(null) });
+  const sync = new WorldSync({ db, connect: async () => world, toolsFile: null, log: () => {}, retryMs: 0, factsEveryMs: 0, inboxGraceMs: 0,
+    callOptions: { baseMs: 0, sleep: async () => {} }, ingest: (k, p, key) => ex.ingest(k, p, key) });
+  door.call("deliver", { event_id: "p1-mail", kind: "mail.received", payload: { from_person: "p1_cto", lead_id: "p1", body: "Ready to book a call", message_id: "m-1" } });
+  world.inbox = [
+    { id: "m-1", channel_id: "p1_cto_email", from: "p1_cto", text: "Ready to book a call" },
+    { id: "m-2", channel_id: "p1_cto_email", from: "p1_cto", text: "Also: who signs the pilot?" },
+    { id: "m-3", channel_id: "p_owner_slack", from: "p_owner", text: "owner chatter" },
+  ];
+  await sync.tick(); await sync.tick();
+  const taken = db.all<{ payload: string }>("SELECT payload FROM events WHERE kind='reply_received' AND json_extract(payload,'$.source')='world_channel_inbox'").map(r => JSON.parse(r.payload));
+  assert.deepEqual(taken.map(t => [t.person_id, t.message_id, t.company_id]), [["p1_cto", "m-2", "p1"]]);
+  assert.deepEqual(inboxMessage({ direction: "outbound", from: "p1_cto", text: "x" }).person, undefined, "our own messages are not replies");
+});
+
+test("a rejected order in a market run: the agent that proposed it is told, once, to answer truthfully and hand off", async () => {
+  const { db, door, action, ex } = setup();
+  db.run("UPDATE events SET state='done'");
+  action("order:p1:product-a:week-2", "submit_order", { person_id: "p1_cto", product_id: "product-a", amount: 4000, start_week: "week-2", request_text: "pilot" }, "awaiting_owner");
+  db.run("UPDATE actions SET run_id='run-x' WHERE action_key='order:p1:product-a:week-2'");
+  db.run("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?)", "run-x", "ev-x", "conversation", 7, "done", JSON.stringify({ model_output: null, next: 0 }), db.now(), db.now());
+  db.run("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?)", "ap-x", "order:p1:product-a:week-2", "run-x", "pending", "order", null, db.now(), null);
+  door.webhook({ webhook_id: "msg_1_evt_1", body: { type: "approval.decided", data: { approval_id: "ap-x", decision: "rejected", by: "p_owner" } } });
+  door.webhook({ webhook_id: "msg_1_evt_1", body: { type: "approval.decided", data: { approval_id: "ap-x", decision: "rejected", by: "p_owner" } } });
+  await ex.runAll();
+  const told = db.all<{ payload: string }>("SELECT payload FROM events WHERE kind='owner_rejected'").map(r => JSON.parse(r.payload));
+  assert.equal(told.length, 1);
+  assert.equal(told[0].agent, "conversation");
+  assert.equal(told[0].person_id, "p1_cto");
+  assert.match(told[0].text, /hand_to_owner/);
+  assert.equal(db.get<{ state: string }>("SELECT state FROM actions WHERE action_key='order:p1:product-a:week-2'")!.state, "rejected");
 });

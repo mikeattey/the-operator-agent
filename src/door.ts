@@ -17,6 +17,7 @@ import type { Registry } from "./registry/load.js";
 import { openMarketRun } from "./policy.js";
 import { addProspect } from "./tools.js";
 import { approvalDecision, worlds } from "./world.js";
+import { leadOf } from "./market.js";
 
 export const CONTRACT = { contract: "operator", contract_version: "1" } as const;
 
@@ -90,6 +91,23 @@ export function mailToReply(p: Record<string, unknown>): Record<string, unknown>
   };
 }
 
+/** Others at the same company (world lead) who opted out: not the person themselves. */
+function optedOutColleagues(db: Db, person: string, company?: string): string[] {
+  const lead = company ?? leadOf(db, person);
+  if (!lead) return [];
+  return db.all<{ person_id: string }>("SELECT person_id FROM opt_outs WHERE person_id <> ?", person)
+    .map(r => r.person_id).filter(p => leadOf(db, p) === lead);
+}
+
+/** How long a deliver may wait for the agents: until just before the item's own deadline (the relay's, epoch ms)
+ *  when it has one, so the answer is "handled" whenever the agents finish in time; else answerWithinMs. Never more
+ *  than 10 minutes. */
+export function waitUntil(answerWithinMs: number, deadlineMs?: number, now = Date.now()): number {
+  const margin = 4_000; // the reply itself takes a round trip to Sim Hours
+  if (deadlineMs && Number.isFinite(deadlineMs) && deadlineMs > now) return Math.min(deadlineMs - margin, now + 600_000);
+  return now + answerWithinMs;
+}
+
 /** What leaves the door: the contract's fields only (the door's own _ev stays inside). ack is true: the event was
  *  taken (the operator contract's ack; a string there read as no answer in practice runs). */
 function publicAnswer(a: unknown): unknown {
@@ -127,13 +145,13 @@ export class FrontDoor {
 
   /** A call as the transport receives it, answered when it is done: deliver waits for the agents (answerWithinMs)
    *  and answers "handled" with what they did; every other tool answers at once. */
-  async callAsync(tool: string, args: Record<string, unknown> = {}): Promise<unknown> {
+  async callAsync(tool: string, args: Record<string, unknown> = {}, o: { deadlineMs?: number } = {}): Promise<unknown> {
     const raw = this.callRaw(tool, args);
     const first = publicAnswer(raw);
     if (tool !== "deliver" || !this.d.answerWithinMs) return first;
     const a = raw as { event_id: string; status: string; _ev?: string };
     if (a.status !== "accepted" || !a._ev) return first;
-    return this.settle(a.event_id, a._ev, first);
+    return this.settle(a.event_id, a._ev, first, waitUntil(this.d.answerWithinMs, o.deadlineMs));
   }
 
   /** A world webhook (kind "webhook" over the relay): {type, webhook_id, body: {type, timestamp, data}}. Acted on
@@ -167,10 +185,9 @@ export class FrontDoor {
 
   /** Wait until the agents have finished event `ack`, then answer with what they did, once: a retry gets the same
    *  answer. If they are not done in time the answer stays "accepted" (not stored, so a retry waits again). */
-  private async settle(eventId: string, ack: string, first: unknown): Promise<unknown> {
+  private async settle(eventId: string, ack: string, first: unknown, until: number): Promise<unknown> {
     const { db } = this.d;
     const key = `${openMarketRun(db) ?? "no-run"}:${eventId}`;
-    const until = Date.now() + (this.d.answerWithinMs ?? 0);
     for (;;) {
       const done = db.get<{ answer: string }>("SELECT answer FROM door_answers WHERE tool='deliver_final' AND key=?", key);
       if (done) return JSON.parse(done.answer);
@@ -293,6 +310,9 @@ export class FrontDoor {
         return { event_id: a.event_id, status: "ignored", ack: true, summary: `no handler for ${a.kind} yet; recorded for the owner` };
       }
       const queued = kind === "reply_received" ? mailToReply(payload) : { ...payload, market_kind: a.kind };
+      // a colleague writing in on their own where someone else opted out: the opt-out is that person's only (R5)
+      const colleagues = typeof queued.person_id === "string" ? optedOutColleagues(this.d.db, queued.person_id, str(queued.company_id)) : [];
+      if (colleagues.length) queued.colleague_opted_out = `${colleagues.join(", ")} opted out; ${String(queued.person_id)} wrote in on their own: record_inbound_contact, then answer them`;
       // a person who writes to us from the market, with their company, is a prospect: recorded so R9 can hold the thread
       if (typeof queued.person_id === "string" && typeof queued.company_id === "string") addProspect(this.d.db, queued.person_id, queued.company_id, "market");
       const ev = this.d.ingest(kind, { ...queued, market_event_id: a.event_id, run_id: run }, `door:${run}:${a.event_id}`);

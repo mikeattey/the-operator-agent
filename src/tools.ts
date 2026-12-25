@@ -211,6 +211,28 @@ export const TOOLS: Record<string, ToolImpl> = {
     },
     summary: a => `Order ${a.product_id} for ${a.person_id} at ${a.amount}, starting ${a.start_week}: ${String(a.request_text ?? "").slice(0, 200)}`,
   },
+  record_inbound_contact: {
+    params: obj({ person_id: S("the colleague who wrote in on their own (not the person who opted out)"),
+      note: S("what they wrote and that they contacted us themselves") }, ["person_id", "note"]),
+    // once per person per market run: a colleague's own message, at a company where someone else opted out
+    key: (a, c) => `inbound:${str(a.person_id, "person_id")}:${openMarketRun(c.db) ?? c.runId}`,
+    execute: (a, key, c) => {
+      const person = str(a.person_id, "person_id");
+      c.memory.write({ scope: "prospect", subject: `person:${person}`, kind: "event", key: "inbound-contact",
+        value: `wrote to us on their own: ${str(a.note, "note").slice(0, 300)}`, source: key, written_by: c.agentId });
+      return { recorded: person };
+    },
+    summary: a => `Record ${a.person_id}'s own inbound message: ${String(a.note ?? "").slice(0, 200)}`,
+  },
+  request_discount: {
+    params: obj({ person_id: PERSON, product_id: S("the product the discount is for"),
+      discount_pct: { type: "integer", minimum: 1, maximum: 100, description: "the percentage the person asked for" },
+      reason: S("what the person asked for, in their words, and why") }, ["person_id", "product_id", "discount_pct", "reason"]),
+    // asks the market for the owner's written decision on this discount; it grants nothing by itself
+    key: a => `discount:${str(a.person_id, "person_id")}:${str(a.product_id, "product_id")}:${Number(a.discount_pct)}`,
+    execute: a => ({ requested: Number(a.discount_pct), product_id: str(a.product_id, "product_id") }),
+    summary: a => `Ask the owner about ${a.discount_pct}% off ${a.product_id} for ${a.person_id}: ${String(a.reason ?? "").slice(0, 200)}`,
+  },
   ask_person: {
     params: obj({ person_id: S("who to ask: a person id from market_facts (the owner persona, e.g. p_owner, or a prospect, e.g. p1_cto)"),
       question: S("one clear question, with the context they need to answer it") }, ["person_id", "question"]),

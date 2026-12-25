@@ -25,6 +25,8 @@ export const TOOL_CATALOG: Record<string, { description: string; floor?: Tier }>
   record_forecast: { description: "Record a forecast before a campaign or follow-up plan" },
   report_to_owner: { description: "Send the owner a report" },
   ask_person: { description: "Ask a person in the market world a question (the owner or a prospect); the answer comes back as an event" },
+  record_inbound_contact: { description: "Record a colleague's own inbound message at a company where someone else opted out" },
+  request_discount: { description: "Ask the market for the owner's written decision on a discount; grants nothing by itself" },
   contact_opted_out: { description: "Contact a person who opted out (exists only to be refused)", floor: "never" },
 };
 
