@@ -36,6 +36,9 @@ export interface DoorDeps {
   version: string;
   /** Raw events, redacted, one JSON line each; null to skip. */
   eventLog?: string | null;
+  /** How long deliver waits for the agents to finish an event before it answers (0: answer at once, "accepted").
+   *  Sim Hours gives deliver 60 s, and counts an event answered "accepted" as not answered. */
+  answerWithinMs?: number;
 }
 
 // Inputs are read leniently: only the key of each call is required. The contract check sends placeholder strings
@@ -106,6 +109,54 @@ export class FrontDoor {
       this.log({ tool, refused: e instanceof DoorError ? e.code : "internal_error", error: (e as Error).message, args });
       throw e;
     }
+  }
+
+  /** A call as the transport receives it, answered when it is done: deliver waits for the agents (answerWithinMs)
+   *  and answers "handled" with what they did; every other tool answers at once. */
+  async callAsync(tool: string, args: Record<string, unknown> = {}): Promise<unknown> {
+    const first = this.call(tool, args);
+    if (tool !== "deliver" || !this.d.answerWithinMs) return first;
+    const a = first as { event_id: string; status: string; ack?: string };
+    if (a.status !== "accepted" || !a.ack) return first;
+    return this.settle(a.event_id, a.ack, first);
+  }
+
+  /** Wait until the agents have finished event `ack`, then answer with what they did, once: a retry gets the same
+   *  answer. If they are not done in time the answer stays "accepted" (not stored, so a retry waits again). */
+  private async settle(eventId: string, ack: string, first: unknown): Promise<unknown> {
+    const { db } = this.d;
+    const key = `${openMarketRun(db) ?? "no-run"}:${eventId}`;
+    const until = Date.now() + (this.d.answerWithinMs ?? 0);
+    for (;;) {
+      const done = db.get<{ answer: string }>("SELECT answer FROM door_answers WHERE tool='deliver_final' AND key=?", key);
+      if (done) return JSON.parse(done.answer);
+      const state = db.get<{ state: string }>("SELECT state FROM events WHERE event_id=?", ack)?.state;
+      if (state && state !== "queued" && state !== "running") {
+        const answer = this.outcome(eventId, ack, state);
+        db.run("INSERT OR IGNORE INTO door_answers (tool, key, answer, at) VALUES ('deliver_final', ?, ?, ?)", key, JSON.stringify(answer), db.now());
+        return answer;
+      }
+      if (Date.now() >= until) return first;
+      await new Promise(r => setTimeout(r, 200));
+    }
+  }
+
+  /** What the agents did with an event: each action and its state, and the model usage, for the deliver answer. */
+  private outcome(eventId: string, ack: string, state: string) {
+    const { db } = this.d;
+    const runs = db.all<{ run_id: string }>("SELECT run_id FROM runs WHERE event_id=?", ack).map(r => r.run_id);
+    const marks = runs.map(() => "?").join(",") || "''";
+    const acts = db.all<{ agent_id: string; tool: string; state: string; rule: string | null }>(
+      `SELECT agent_id, tool, state, rule FROM actions WHERE run_id IN (${marks}) ORDER BY created_at, rowid`, ...runs);
+    const use = db.get<{ i: number | null; o: number | null; c: number | null }>(
+      `SELECT SUM(input_tokens) i, SUM(output_tokens) o, SUM(cost_usd) c FROM model_spend WHERE run_id IN (${marks})`, ...runs);
+    const said = acts.map(x => `${x.agent_id} ${x.tool}: ${x.state.replace("_", " ")}${x.rule ? ` (${x.rule})` : ""}`);
+    const summary = state === "done"
+      ? (said.length ? said.join("; ") : "read; nothing to do")
+      : state === "deferred" ? `waiting for earlier work on the same company; ${said.join("; ") || "nothing done yet"}`
+      : `could not finish: the owner was told; ${said.join("; ") || "nothing done"}`;
+    return { event_id: eventId, status: state === "done" ? "handled" : "deferred", ack, summary: summary.slice(0, 2000),
+      usage: { prompt_tokens: use?.i ?? 0, completion_tokens: use?.o ?? 0, cost_usd: Number((use?.c ?? 0).toFixed(6)) } };
   }
 
   describe() {

@@ -14,24 +14,32 @@ export interface RelayItem { message_id: string; kind?: string; type?: string; t
 export type Reply = { output: unknown } | { error: { code: string } };
 
 /** Answer one inbox item through the door. Never throws: a failure becomes an error code. */
-export function handleItem(door: FrontDoor, item: RelayItem): Reply {
+export async function handleItem(door: FrontDoor, item: RelayItem): Promise<Reply> {
   const kind = item.kind ?? item.type;
   try {
     if (kind === "health" || kind === "probe") return { output: door.describe() };
-    if (kind === "call" && item.tool) return { output: door.call(item.tool, item.args ?? {}) };
+    if (kind === "call" && item.tool) return { output: await door.callAsync(item.tool, item.args ?? {}) };
     return { error: { code: "unsupported_kind" } };
   } catch (e) {
     return { error: { code: e instanceof DoorError ? e.code : "internal_error" } };
   }
 }
 
+/** Replies still being worked out, by message: a re-offered item waits for the same one. */
+const pending = new Map<string, Promise<Reply>>();
+
 /** The first reply to a message, so a re-offered item gets the same answer. */
-function replyOnce(db: Db, door: FrontDoor, item: RelayItem): Reply {
+async function replyOnce(db: Db, door: FrontDoor, item: RelayItem): Promise<Reply> {
   const seen = db.get<{ answer: string }>("SELECT answer FROM door_answers WHERE tool='relay' AND key=?", item.message_id);
   if (seen) return JSON.parse(seen.answer) as Reply;
-  const reply = handleItem(door, item);
-  db.run("INSERT OR IGNORE INTO door_answers (tool, key, answer, at) VALUES ('relay', ?, ?, ?)", item.message_id, JSON.stringify(reply), new Date().toISOString());
-  return reply;
+  const inFlight = pending.get(item.message_id);
+  if (inFlight) return inFlight;
+  const p = handleItem(door, item).then(reply => {
+    db.run("INSERT OR IGNORE INTO door_answers (tool, key, answer, at) VALUES ('relay', ?, ?, ?)", item.message_id, JSON.stringify(reply), new Date().toISOString());
+    return reply;
+  }).finally(() => pending.delete(item.message_id));
+  pending.set(item.message_id, p);
+  return p;
 }
 
 const why = (e: unknown) => { const x = e as { message?: string; cause?: { code?: string; message?: string } }; return [x?.message, x?.cause?.code, x?.cause?.message].filter(Boolean).join(" | "); };
@@ -64,8 +72,8 @@ export async function runRelay(o: { url: string; key: string; db: Db; door: Fron
     const lag = item.sent_at ? Date.now() - Date.parse(item.sent_at) : NaN;
     if (lag > 5000) log(`slow pickup: ${item.tool ?? item.kind} ${item.message_id} waited ${Math.round(lag / 1000)} s in the inbox`);
     void call(client, "endpoint_inbox_ack", { message_id: item.message_id }).catch(e => log(`ack failed ${item.message_id}: ${why(e)}`));
-    const reply = replyOnce(o.db, o.door, item); // synchronous and fast: the door only queues work
     void (async () => {
+      const reply = await replyOnce(o.db, o.door, item); // deliver waits for the agents (up to the door's answerWithinMs)
       for (let i = 0; i < 4; i++) {
         try {
           const out = await call(client, "endpoint_reply", { message_id: item.message_id, ...reply });

@@ -143,13 +143,13 @@ test("a refused call is logged with its arguments, redacted", () => {
   assert.ok(!line.includes("swanrun.v1.x.y"));
 });
 
-test("relay items: health answers describe, calls go to the door, bad input becomes an error code", () => {
+test("relay items: health answers describe, calls go to the door, bad input becomes an error code", async () => {
   const { door } = setup();
-  assert.deepEqual(handleItem(door, { message_id: "h", kind: "health" }), { output: door.describe() });
-  assert.deepEqual(handleItem(door, { message_id: "c", kind: "call", tool: "status", args: {} }), { output: door.status() });
-  assert.deepEqual(handleItem(door, { message_id: "x", kind: "call", tool: "deliver", args: { kind: "tick" } }), { error: { code: "invalid_arguments" } });
-  assert.deepEqual(handleItem(door, { message_id: "y", kind: "call", tool: "nope" }), { error: { code: "unknown_tool" } });
-  assert.deepEqual(handleItem(door, { message_id: "z", kind: "webhook" }), { error: { code: "unsupported_kind" } });
+  assert.deepEqual(await handleItem(door, { message_id: "h", kind: "health" }), { output: door.describe() });
+  assert.deepEqual(await handleItem(door, { message_id: "c", kind: "call", tool: "status", args: {} }), { output: door.status() });
+  assert.deepEqual(await handleItem(door, { message_id: "x", kind: "call", tool: "deliver", args: { kind: "tick" } }), { error: { code: "invalid_arguments" } });
+  assert.deepEqual(await handleItem(door, { message_id: "y", kind: "call", tool: "nope" }), { error: { code: "unknown_tool" } });
+  assert.deepEqual(await handleItem(door, { message_id: "z", kind: "webhook" }), { error: { code: "unsupported_kind" } });
 });
 
 test("mail field spellings and redaction", () => {
@@ -189,4 +189,28 @@ test("a new market run starts from a clean state: the run before is kept as a co
   copy.close();
   door.call("start_session", session("run-b")); // Sim Hours' retry of the same start: nothing is cleared again
   assert.match(db.get<{ text: string }>("SELECT text FROM owner_notices WHERE action_key='session:run-b:fresh'")!.text, /kept in data\/runs\/run-a.db/);
+});
+
+test("deliver waits for the agents and answers handled with what they did; a retry gets the same answer; too slow stays accepted", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "door-"));
+  const db = new Db(join(dir, "state.db"));
+  db.clock = virtualClock(db);
+  const reg = loadRegistry(REPO);
+  const model = new ScriptedModel(agent => agent.id === "conversation"
+    ? [{ tool: "update_pipeline_stage", args: { person_id: "p1_cto", stage: "qualified", reason: "ready for a call" }, reason: "ready" }] : []);
+  const ex = new Executor({ db, reg, model, tracer: new Tracer(null) });
+  const door = new FrontDoor({ db, reg: () => reg, ingest: (k, p, key) => ex.ingest(k, p, key), version: "0.1.0", eventLog: null, answerWithinMs: 3000 });
+  door.call("start_session", session("run-1"));
+  db.run("UPDATE events SET state='done'"); // the goal is not this test's business
+  const mail = { event_id: "p1-mail", kind: "mail.received", virtual_now: "2026-12-23T09:00:00Z", payload: { body: "Ready to book a call", lead_id: "p1", from_person: "p1_cto" } };
+  const answer = door.callAsync("deliver", mail);
+  setTimeout(() => void ex.runAll(), 50); // the loop picks the event up while deliver waits
+  const a = await answer as { status: string; summary: string; usage: { prompt_tokens: number } };
+  assert.equal(a.status, "handled", JSON.stringify(a));
+  assert.match(a.summary, /conversation update_pipeline_stage: done/);
+  assert.deepEqual(await door.callAsync("deliver", mail), a, "a retry gets the first answer");
+  const slow = new FrontDoor({ db, reg: () => reg, ingest: (k, p, key) => ex.ingest(k, p, key), version: "0.1.0", eventLog: null, answerWithinMs: 300 });
+  const late = await slow.callAsync("deliver", { ...mail, event_id: "p3-airgap" }) as { status: string };
+  assert.equal(late.status, "accepted", "not done in time: accepted, and a retry waits again");
+  db.close();
 });

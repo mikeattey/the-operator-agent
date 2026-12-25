@@ -82,7 +82,7 @@ export function defaultProviders(db: Db, mem: Memory, reg: () => Registry): Reco
     },
     offer: () => {
       const s = session();
-      const priced = (JSON.parse(s?.products ?? "[]") as unknown[]).filter((x): x is string => typeof x === "string")
+      const priced = ((JSON.parse(s?.products ?? "null") ?? []) as unknown[]).filter((x): x is string => typeof x === "string")
         .map(p => `${p}: ${marketPrice(db, p) ? `pilot ${marketPrice(db, p)! / 100} USD, set by the owner` : "no price yet: ask the owner before quoting or ordering"}`);
       const market = priced.length ? `market products in this run:\n${priced.join("\n")}` : "";
       const ours = [...reg().products.values()].map(p => `${p.id} (${p.status}): ${p.name}; price ${p.offer.price.amount} ${p.offer.price.currency}` +
