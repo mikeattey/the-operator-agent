@@ -37,6 +37,8 @@ export class MarketWorld implements WorldConn {
         return text({ ok: true, data: { status: "error", replayed: false, response: { error: "invalid_stage_transition" }, tool: name }, error: null, grade: null });
       this.stages[lead] = to;
     }
+    // the CRM moves the lead to pilot_ordered itself when an order is placed (runs 8, 9)
+    if (name === "crm_submit_delivery_order") this.stages[String(args.lead_id)] = "pilot_ordered";
     this.calls.push({ name, args });
     const answers: Record<string, unknown> = {
       crm_list_leads: ok({ leads: [{ lead_id: "p1", company: "P1 Labs", size: 40, stage: "new" }, { lead_id: "p2", company: "P2 Ops", size: 8, stage: "new" }] }),

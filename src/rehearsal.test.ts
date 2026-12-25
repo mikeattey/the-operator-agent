@@ -92,7 +92,8 @@ test("the practice scenario end to end: every deliver is handled, the order at t
   assert.equal(sends.length, 2, "p1's booking confirmation and p3's decline");
   assert.ok(!sends.some(s => /p2/.test(String(s.channel_id))), "nothing to the opted-out person");
   const stages = calls("crm_upsert_lead").map(a => `${String(a.lead_id)}:${String(a.stage)}`);
-  assert.deepEqual(stages.sort(), ["p1:call_booked", "p1:contacted", "p1:pilot_ordered", "p1:proposal_sent", "p1:qualified", "p2:opted_out", "p3:handed_to_owner"],
+  assert.deepEqual(stages.sort(), ["p1:call_booked", "p1:contacted", "p1:qualified", "p2:opted_out", "p3:handed_to_owner"],
     JSON.stringify(db.all("SELECT a.action_key, a.state, a.rule, a.reason, s.state sync, s.error FROM actions a LEFT JOIN world_sync s USING (action_key) WHERE a.args LIKE '%p3%'")));
   assert.equal(calls("crm_apply_owner_policy").length, 1);
+  assert.equal(calls("crm_submit_delivery_order").length, 1, "the order is sent once: the CRM sets pilot_ordered itself");
 });

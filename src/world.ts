@@ -405,8 +405,20 @@ export class WorldSync {
           for (const c of toSend) {
             if (db.isKilled()) throw new WorldToolError("kill switch on", true);
             // a call without a key is made once: a retry could do it twice
+            if (c.tool === "crm_upsert_lead") {
+              // a stage the CRM refuses for good (invalid_stage_transition) is noted, not retried: retrying repeats the
+              // calls before it (run 9: the order was sent again and again for the pilot_ordered write after it)
+              try { results.push(await this.callChat(runId, conn, c.tool, c.args, this.o.callOptions)); }
+              catch (e) {
+                if (!(e instanceof WorldToolError) || e.transient) throw e;
+                results.push({ stage_refused: String(c.args.stage), error: e.message });
+                this.tellOnce(`stage:${r.action_key}:${String(c.args.stage)}`, `The CRM refused stage ${String(c.args.stage)} for ${String(c.args.lead_id)} (${r.action_key}): ${e.message}. The rest of the action went ahead.`);
+                break; // the steps after a refused one would be refused too
+              }
+              noteStage(db, runId, String(c.args.lead_id), String(c.args.stage));
+              continue;
+            }
             results.push(await this.callChat(runId, conn, c.tool, c.args, hasKey(c.tool) ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 }));
-            if (c.tool === "crm_upsert_lead") noteStage(db, runId, String(c.args.lead_id), String(c.args.stage));
           }
           mark("sent", results.length === 1 ? results[0] : results, null); n++;
           if (r.tool === "ask_person") {
