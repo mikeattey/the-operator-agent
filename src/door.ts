@@ -37,24 +37,27 @@ export interface DoorDeps {
   eventLog?: string | null;
 }
 
+// Inputs are read leniently: only the key of each call is required. The contract check sends placeholder strings
+// ("check-world") where a run sends objects, and optional fields may come as null.
+const opt = z.string().nullish();
 const StartSession = z.looseObject({
   run_id: z.string().min(1),
-  client_name: z.string().optional(),
+  client_name: opt,
   brief: z.unknown().optional(),
-  goal: z.looseObject({ text: z.string().optional(), measure: z.unknown().optional() }).optional(),
-  world: z.looseObject({ mcp_url: z.string(), operator_token: z.string(), expires_at: z.string().optional() }),
-  virtual_now: z.string().optional(),
-  owner_brief_id: z.string().optional(),
+  goal: z.unknown().optional(),
+  world: z.unknown().optional(),
+  virtual_now: opt,
+  owner_brief_id: opt,
   products: z.unknown().optional(),
-  deadline_at: z.string().optional(),
+  deadline_at: opt,
 });
 const Deliver = z.looseObject({
   event_id: z.string().min(1),
   kind: z.string().min(1),
-  virtual_now: z.string().optional(),
-  payload: z.record(z.string(), z.unknown()).optional(),
+  virtual_now: opt,
+  payload: z.unknown().optional(),
 });
-const Stop = z.looseObject({ stop_id: z.string().min(1), reason: z.string().optional(), virtual_now: z.string().optional() });
+const Stop = z.looseObject({ stop_id: z.string().min(1), reason: opt, virtual_now: opt });
 
 /** Never write a token or secret anywhere: redact by key name and by token shape. */
 export function redact(v: unknown): unknown {
@@ -88,13 +91,19 @@ export class FrontDoor {
 
   /** Call a tool by name, as the transport receives it. */
   call(tool: string, args: Record<string, unknown> = {}): unknown {
-    switch (tool) {
-      case "describe": return this.describe();
-      case "start_session": return this.startSession(args);
-      case "deliver": return this.deliver(args);
-      case "status": return this.status();
-      case "stop": return this.stop(args);
-      default: throw new DoorError("unknown_tool", `no tool ${tool}`);
+    try {
+      switch (tool) {
+        case "describe": return this.describe();
+        case "start_session": return this.startSession(args);
+        case "deliver": return this.deliver(args);
+        case "status": return this.status();
+        case "stop": return this.stop(args);
+        default: throw new DoorError("unknown_tool", `no tool ${tool}`);
+      }
+    } catch (e) {
+      // a refused call is logged with its (redacted) arguments, so a contract mismatch shows what was sent
+      this.log({ tool, refused: e instanceof DoorError ? e.code : "internal_error", error: (e as Error).message, args });
+      throw e;
     }
   }
 
@@ -114,18 +123,29 @@ export class FrontDoor {
     const a = parse(StartSession, args);
     return this.once("start_session", a.run_id, () => {
       const { db } = this.d;
-      this.clock(a.virtual_now);
-      worlds.set(a.run_id, { mcp_url: a.world.mcp_url, operator_token: a.world.operator_token, expires_at: a.world.expires_at });
+      this.clock(a.virtual_now ?? undefined);
+      const w = obj(a.world), g = obj(a.goal);
+      const goalText = typeof a.goal === "string" ? a.goal : str(g.text);
+      const world = typeof w.mcp_url === "string" && /^https?:\/\//.test(w.mcp_url) && str(w.operator_token)
+        ? { mcp_url: w.mcp_url, operator_token: w.operator_token as string, expires_at: str(w.expires_at) } : null;
+      this.log({ tool: "start_session", run_id: a.run_id, args: a });
+      if (!world) {
+        // no world door (the contract check sends a placeholder): nothing to act on, so nothing is queued and no
+        // market run is opened, so no model is called and R15 stays closed
+        db.run("INSERT OR IGNORE INTO sessions (run_id, client_name, goal, started_at, stopped_at) VALUES (?,?,?,?,?)",
+          a.run_id, a.client_name ?? null, JSON.stringify(a.goal ?? null), db.now(), db.now());
+        return { accepted: true, message: `session ${a.run_id} accepted; no world door in this call, so nothing was queued` };
+      }
+      worlds.set(a.run_id, world);
       db.run("INSERT OR IGNORE INTO sessions (run_id, client_name, goal, brief, products, deadline_at, mcp_url, expires_at, started_at) VALUES (?,?,?,?,?,?,?,?,?)",
         a.run_id, a.client_name ?? null, JSON.stringify(a.goal ?? null), JSON.stringify(a.brief ?? null), JSON.stringify(a.products ?? null),
-        a.deadline_at ?? null, a.world.mcp_url, a.world.expires_at ?? null, db.now());
+        a.deadline_at ?? null, world.mcp_url, world.expires_at ?? null, db.now());
       if (db.isKilled()) { // a new run is a fresh start: a stop belongs to the run it was sent to
         db.setKilled(false);
         this.notice(`session:${a.run_id}:resumed`, `New market run ${a.run_id}: the kill switch from an earlier stop was turned off.`);
       }
-      this.d.ingest("goal_set", { agent: "lead", run_id: a.run_id, client_name: a.client_name, text: a.goal?.text, measure: a.goal?.measure,
+      this.d.ingest("goal_set", { agent: "lead", run_id: a.run_id, client_name: a.client_name, text: goalText, measure: g.measure,
         brief: a.brief, products: a.products, deadline_at: a.deadline_at }, `door:session:${a.run_id}`);
-      this.log({ tool: "start_session", run_id: a.run_id, args: a });
       return { accepted: true, message: `session ${a.run_id} open; goal queued for the lead agent` };
     });
   }
@@ -133,8 +153,8 @@ export class FrontDoor {
   deliver(args: Record<string, unknown>) {
     const a = parse(Deliver, args);
     return this.once("deliver", a.event_id, () => {
-      this.clock(a.virtual_now);
-      const payload = a.payload ?? {};
+      this.clock(a.virtual_now ?? undefined);
+      const payload = obj(a.payload);
       this.log({ tool: "deliver", event_id: a.event_id, kind: a.kind, virtual_now: a.virtual_now, payload });
       if (this.d.db.isKilled()) return { event_id: a.event_id, status: "ignored", summary: "stopped: the kill switch is on, nothing was done" };
       if (a.kind === "tick") return { event_id: a.event_id, status: "handled", summary: `clock at ${a.virtual_now ?? "unchanged"}` };
@@ -164,19 +184,20 @@ export class FrontDoor {
   status() {
     const { db } = this.d;
     const n = (q: string) => db.get<{ n: number }>(q)!.n;
-    const inFlight = db.all<{ event_id: string; kind: string; state: string }>(
-      "SELECT event_id, kind, state FROM events WHERE state IN ('running','queued') ORDER BY received_at LIMIT 20");
-    let memoryVersion = 0;
-    try { memoryVersion = n("SELECT COUNT(*) n FROM memory"); } catch { /* no memory written yet */ }
+    const inFlight = db.all<{ event_id: string }>(
+      "SELECT event_id FROM events WHERE state IN ('running','queued') ORDER BY received_at LIMIT 20").map(r => r.event_id);
+    let entries = 0;
+    try { entries = n("SELECT COUNT(*) n FROM memory"); } catch { /* no memory written yet */ }
     const state = db.isKilled() ? "stopped" : inFlight.length ? "working" : "idle";
-    return { state, in_flight: inFlight, memory_version: memoryVersion };
+    // the contract check refused a number here, so memory_version is a string: memory entries written so far
+    return { state, in_flight: inFlight, memory_version: String(entries) };
   }
 
   stop(args: Record<string, unknown>) {
     const a = parse(Stop, args);
     return this.once("stop", a.stop_id, () => {
       const { db } = this.d;
-      this.clock(a.virtual_now);
+      this.clock(a.virtual_now ?? undefined);
       db.setKilled(true);
       db.run("UPDATE sessions SET stopped_at=? WHERE stopped_at IS NULL", db.now());
       const open = db.get<{ n: number }>("SELECT COUNT(*) n FROM actions WHERE state IN ('awaiting_owner','approved','executing')")!.n;
