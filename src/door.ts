@@ -1,0 +1,219 @@
+// The market's front door: Sim Hours' operator contract v1 (operator@1.0.0), five tools.
+//   describe       health check (5 s)
+//   start_session  opens a run once (60 s); a repeat with the same run_id returns the first answer
+//   deliver        one event in virtual time (60 s); a repeat with the same event_id returns the first answer
+//   status         the agent's state (5 s)
+//   stop           the owner's kill switch (15 s); after it, no more writes to the world
+// The door only queues events and flips the kill switch, like the owner's commands: effects happen in the loop,
+// through the action log. Every answer is stored by tool and key before it is returned, so a retry (Sim Hours
+// retries once, with the same key) gets the first answer and nothing happens twice. Handlers are synchronous, so
+// two copies of one call can never interleave inside a process.
+// The world token from start_session is kept in memory only, never in the database, traces or logs.
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { z } from "zod";
+import type { Db } from "./db.js";
+import type { Registry } from "./registry/load.js";
+
+export const CONTRACT = { contract: "operator", contract_version: "1" } as const;
+
+export interface World { mcp_url: string; operator_token: string; expires_at?: string }
+/** run_id -> world door. In memory only: a token must never reach the disk. */
+export const worlds = new Map<string, World>();
+
+/** How a market event kind enters the queue. Kinds with no entry are recorded, told to the owner and answered
+ *  "ignored", never guessed at. */
+const ROUTES: Record<string, string> = {
+  "mail.received": "reply_received",
+  "delivery.updated": "order_status_changed",
+};
+
+export interface DoorDeps {
+  db: Db;
+  reg: () => Registry;
+  ingest: (kind: string, payload: Record<string, unknown>, dedupeKey: string) => string | null;
+  version: string;
+  /** Raw events, redacted, one JSON line each; null to skip. */
+  eventLog?: string | null;
+}
+
+const StartSession = z.looseObject({
+  run_id: z.string().min(1),
+  client_name: z.string().optional(),
+  brief: z.unknown().optional(),
+  goal: z.looseObject({ text: z.string().optional(), measure: z.unknown().optional() }).optional(),
+  world: z.looseObject({ mcp_url: z.string(), operator_token: z.string(), expires_at: z.string().optional() }),
+  virtual_now: z.string().optional(),
+  owner_brief_id: z.string().optional(),
+  products: z.unknown().optional(),
+  deadline_at: z.string().optional(),
+});
+const Deliver = z.looseObject({
+  event_id: z.string().min(1),
+  kind: z.string().min(1),
+  virtual_now: z.string().optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
+});
+const Stop = z.looseObject({ stop_id: z.string().min(1), reason: z.string().optional(), virtual_now: z.string().optional() });
+
+/** Never write a token or secret anywhere: redact by key name and by token shape. */
+export function redact(v: unknown): unknown {
+  if (typeof v === "string") return v.replace(/(swanrun|swrelay|whsec)[._][A-Za-z0-9._-]+/g, "<redacted>");
+  if (Array.isArray(v)) return v.map(redact);
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) =>
+    [k, /token|secret|key|authorization|password/i.test(k) && typeof x === "string" ? "<redacted>" : redact(x)]));
+  return v;
+}
+
+const str = (...vs: unknown[]) => vs.find(v => typeof v === "string" && v.length > 0) as string | undefined;
+const obj = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {});
+
+/** A received mail in the queue's terms. The market's field names are not confirmed yet, so the known spellings are
+ *  tried and the whole payload is kept under `market`. */
+export function mailToReply(p: Record<string, unknown>): Record<string, unknown> {
+  const from = obj(p.from), msg = obj(p.message);
+  return {
+    person_id: str(p.person_id, p.from_person_id, from.person_id, from.id, from.email, p.from, p.sender),
+    company_id: str(p.company_id, from.company_id, p.company),
+    text: str(p.text, p.body, msg.text, msg.body),
+    message_id: str(p.message_id, msg.id, p.id),
+    subject: str(p.subject, msg.subject),
+    market: p,
+  };
+}
+
+export class FrontDoor {
+  constructor(private d: DoorDeps) {}
+
+  /** Call a tool by name, as the transport receives it. */
+  call(tool: string, args: Record<string, unknown> = {}): unknown {
+    switch (tool) {
+      case "describe": return this.describe();
+      case "start_session": return this.startSession(args);
+      case "deliver": return this.deliver(args);
+      case "status": return this.status();
+      case "stop": return this.stop(args);
+      default: throw new DoorError("unknown_tool", `no tool ${tool}`);
+    }
+  }
+
+  describe() {
+    const reg = this.d.reg();
+    return {
+      ...CONTRACT,
+      name: "operator-agent",
+      version: this.d.version,
+      models: [...new Set([...reg.agents.values()].map(a => a.model.name))].sort(),
+      products: [...reg.products.keys()].sort(),
+      capabilities: ["policy-tiers", "owner-approval", "exactly-once-actions", "checkpoint-resume", "kill-switch", "spend-cap"],
+    };
+  }
+
+  startSession(args: Record<string, unknown>) {
+    const a = parse(StartSession, args);
+    return this.once("start_session", a.run_id, () => {
+      const { db } = this.d;
+      this.clock(a.virtual_now);
+      worlds.set(a.run_id, { mcp_url: a.world.mcp_url, operator_token: a.world.operator_token, expires_at: a.world.expires_at });
+      db.run("INSERT OR IGNORE INTO sessions (run_id, client_name, goal, brief, products, deadline_at, mcp_url, expires_at, started_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        a.run_id, a.client_name ?? null, JSON.stringify(a.goal ?? null), JSON.stringify(a.brief ?? null), JSON.stringify(a.products ?? null),
+        a.deadline_at ?? null, a.world.mcp_url, a.world.expires_at ?? null, db.now());
+      if (db.isKilled()) { // a new run is a fresh start: a stop belongs to the run it was sent to
+        db.setKilled(false);
+        this.notice(`session:${a.run_id}:resumed`, `New market run ${a.run_id}: the kill switch from an earlier stop was turned off.`);
+      }
+      this.d.ingest("goal_set", { agent: "lead", run_id: a.run_id, client_name: a.client_name, text: a.goal?.text, measure: a.goal?.measure,
+        brief: a.brief, products: a.products, deadline_at: a.deadline_at }, `door:session:${a.run_id}`);
+      this.log({ tool: "start_session", run_id: a.run_id, args: a });
+      return { accepted: true, message: `session ${a.run_id} open; goal queued for the lead agent` };
+    });
+  }
+
+  deliver(args: Record<string, unknown>) {
+    const a = parse(Deliver, args);
+    return this.once("deliver", a.event_id, () => {
+      this.clock(a.virtual_now);
+      const payload = a.payload ?? {};
+      this.log({ tool: "deliver", event_id: a.event_id, kind: a.kind, virtual_now: a.virtual_now, payload });
+      if (this.d.db.isKilled()) return { event_id: a.event_id, status: "ignored", summary: "stopped: the kill switch is on, nothing was done" };
+      if (a.kind === "tick") return { event_id: a.event_id, status: "handled", summary: `clock at ${a.virtual_now ?? "unchanged"}` };
+      const kind = ROUTES[a.kind];
+      if (!kind) {
+        this.notice(`door:${a.event_id}`, `The market sent a ${a.kind} event (${a.event_id}) that no agent handles yet; it was recorded and nothing was done.`);
+        return { event_id: a.event_id, status: "ignored", summary: `no handler for ${a.kind} yet; recorded for the owner` };
+      }
+      const queued = kind === "reply_received" ? mailToReply(payload) : { ...payload, market_kind: a.kind };
+      const ev = this.d.ingest(kind, { ...queued, market_event_id: a.event_id }, `door:${a.event_id}`);
+      return { event_id: a.event_id, status: "accepted", ack: ev ?? undefined, summary: `queued as ${kind}` };
+    });
+  }
+
+  status() {
+    const { db } = this.d;
+    const n = (q: string) => db.get<{ n: number }>(q)!.n;
+    const inFlight = db.all<{ event_id: string; kind: string; state: string }>(
+      "SELECT event_id, kind, state FROM events WHERE state IN ('running','queued') ORDER BY received_at LIMIT 20");
+    let memoryVersion = 0;
+    try { memoryVersion = n("SELECT COUNT(*) n FROM memory"); } catch { /* no memory written yet */ }
+    const state = db.isKilled() ? "stopped" : inFlight.length ? "working" : "idle";
+    return { state, in_flight: inFlight, memory_version: memoryVersion };
+  }
+
+  stop(args: Record<string, unknown>) {
+    const a = parse(Stop, args);
+    return this.once("stop", a.stop_id, () => {
+      const { db } = this.d;
+      this.clock(a.virtual_now);
+      db.setKilled(true);
+      db.run("UPDATE sessions SET stopped_at=? WHERE stopped_at IS NULL", db.now());
+      const open = db.get<{ n: number }>("SELECT COUNT(*) n FROM actions WHERE state IN ('awaiting_owner','approved','executing')")!.n;
+      this.notice(`stop:${a.stop_id}`, `The market sent stop ${a.stop_id}${a.reason ? ` (${a.reason})` : ""}: kill switch ON, no further writes. ${open} action(s) left open.`);
+      this.log({ tool: "stop", stop_id: a.stop_id, reason: a.reason });
+      return { stopped: true, open_actions: open };
+    });
+  }
+
+  /** The first answer for this tool and key, or run fn and store its answer. */
+  private once<T>(tool: string, key: string, fn: () => T): T {
+    return this.d.db.tx(() => { // checked inside the transaction: another process sharing the file waits its turn
+      const seen = this.d.db.get<{ answer: string }>("SELECT answer FROM door_answers WHERE tool=? AND key=?", tool, key);
+      if (seen) return JSON.parse(seen.answer) as T;
+      const answer = fn();
+      this.d.db.run("INSERT INTO door_answers (tool, key, answer, at) VALUES (?,?,?,?)", tool, key, JSON.stringify(answer), this.d.db.now());
+      return answer;
+    });
+  }
+
+  /** The market's virtual time, kept for the loop's clock in door mode. */
+  private clock(virtualNow?: string) {
+    if (!virtualNow || Number.isNaN(Date.parse(virtualNow))) return;
+    this.d.db.run("INSERT INTO control VALUES ('virtual_now', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+      new Date(virtualNow).toISOString(), new Date().toISOString());
+  }
+
+  private notice(ref: string, text: string) {
+    // only called inside once(), so each notice is written once per call key
+    this.d.db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", ref, text, this.d.db.now());
+  }
+
+  private log(rec: Record<string, unknown>) {
+    if (!this.d.eventLog) return;
+    try {
+      mkdirSync(dirname(this.d.eventLog), { recursive: true });
+      appendFileSync(this.d.eventLog, JSON.stringify(redact({ at: new Date().toISOString(), ...rec })) + "\n");
+    } catch { /* logging never breaks the door */ }
+  }
+}
+
+/** The loop's clock in door mode: the market's virtual time when it has sent one, else the wall clock. */
+export function virtualClock(db: Db): () => string {
+  return () => db.get<{ value: string }>("SELECT value FROM control WHERE key='virtual_now'")?.value ?? new Date().toISOString();
+}
+
+export class DoorError extends Error { constructor(readonly code: string, message: string) { super(message); } }
+
+function parse<T>(schema: z.ZodType<T>, args: unknown): T {
+  const r = schema.safeParse(args);
+  if (!r.success) throw new DoorError("invalid_arguments", r.error.issues.map(i => `${i.path.join(".") || "input"}: ${i.message}`).join("; "));
+  return r.data;
+}

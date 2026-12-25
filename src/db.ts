@@ -54,6 +54,11 @@ CREATE TABLE IF NOT EXISTS calls (              -- R14: one booking per open slo
 CREATE TABLE IF NOT EXISTS pipeline (           -- where each prospect stands
   person_id TEXT PRIMARY KEY, company_id TEXT, stage TEXT NOT NULL, reason TEXT, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS door_answers (       -- the market's front door: the first answer to each call, by tool and key
+  tool TEXT NOT NULL, key TEXT NOT NULL, answer TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (tool, key));
+CREATE TABLE IF NOT EXISTS sessions (           -- market runs opened by start_session (the world token is never stored)
+  run_id TEXT PRIMARY KEY, client_name TEXT, goal TEXT, brief TEXT, products TEXT, deadline_at TEXT,
+  mcp_url TEXT, expires_at TEXT, started_at TEXT NOT NULL, stopped_at TEXT);
 `;
 
 export class Db {
@@ -64,6 +69,7 @@ export class Db {
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.sql = new DatabaseSync(path);
+    this.sql.exec("PRAGMA busy_timeout = 5000"); // the loop, the front door and owner commands share the file
     this.sql.exec(SCHEMA);
   }
 
