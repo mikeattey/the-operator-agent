@@ -190,6 +190,11 @@
             "kind": {
               "type": "string",
               "const": "sandbox_only"
+            },
+            "market_world": {
+              "default": false,
+              "description": "also allow the Sim Hours market world's mail while a market run is open",
+              "type": "boolean"
             }
           },
           "required": [

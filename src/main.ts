@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { Db } from "./db.js";
 import { FrontDoor, virtualClock } from "./door.js";
 import { DEFAULT_RELAY_URL, runRelay } from "./relay.js";
+import { WorldSync } from "./world.js";
 import { Executor } from "./executor.js";
 import { ScriptedModel, type Model } from "./model.js";
 import { LlmModel, llmConfig } from "./llm.js";
@@ -106,6 +107,8 @@ export async function runDoor(o: Options, key: string, url: string, signal: Abor
   const log = o.log ?? console.log;
   const { db, door } = openDoor(o);
   const loop = runLoop(o, { signal, virtualTime: true });
+  // done actions and pending approvals go to the market world (the action log is the outbox)
+  const sync = new WorldSync({ db, log, toolsFile: join(o.root, "data", "door", "world-tools.json") }).run(signal);
   let wait = 500;
   try {
     while (!signal.aborted) {
@@ -117,7 +120,7 @@ export async function runDoor(o: Options, key: string, url: string, signal: Abor
       }
     }
   } finally {
-    await loop;
+    await Promise.all([loop, sync]);
     db.close();
   }
 }

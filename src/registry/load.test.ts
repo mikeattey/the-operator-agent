@@ -107,8 +107,8 @@ test("a rule can only tighten a tier, and a replaced rule stops applying", () =>
   // R14 sets book_call to act_notify for conversation; a new stricter rule replaces it.
   const root = copyWith(r => sub(r, "registry/rules.yaml",
     "    enforcement: { kind: tier, tool: book_call, tier: act_notify }",
-    "    replaced_by: R15\n    enforcement: { kind: tier, tool: book_call, tier: act_notify }\n" +
-    "  - id: R15\n    version: 1\n    text: Calls wait for the owner.\n    owner: owner-dev\n    scope: { kind: business }\n" +
+    "    replaced_by: R16\n    enforcement: { kind: tier, tool: book_call, tier: act_notify }\n" +
+    "  - id: R16\n    version: 1\n    text: Calls wait for the owner.\n    owner: owner-dev\n    scope: { kind: business }\n" +
     "    effective_from: 2026-12-23\n    enforcement: { kind: tier, tool: book_call, tier: await_owner }"));
   const reg = loadRegistry(root);
   assert.equal(effectiveTier(reg, "conversation", "book_call"), "await_owner");

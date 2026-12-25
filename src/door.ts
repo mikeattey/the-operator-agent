@@ -14,12 +14,12 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import type { Db } from "./db.js";
 import type { Registry } from "./registry/load.js";
+import { addProspect } from "./tools.js";
+import { approvalDecision, worlds } from "./world.js";
 
 export const CONTRACT = { contract: "operator", contract_version: "1" } as const;
 
-export interface World { mcp_url: string; operator_token: string; expires_at?: string }
-/** run_id -> world door. In memory only: a token must never reach the disk. */
-export const worlds = new Map<string, World>();
+export { worlds, type World } from "./world.js";
 
 /** How a market event kind enters the queue. Kinds with no entry are recorded, told to the owner and answered
  *  "ignored", never guessed at. */
@@ -75,6 +75,7 @@ export function mailToReply(p: Record<string, unknown>): Record<string, unknown>
   return {
     person_id: str(p.person_id, p.from_person_id, from.person_id, from.id, from.email, p.from, p.sender),
     company_id: str(p.company_id, from.company_id, p.company),
+    email: str(p.from_email, from.email, p.reply_to, typeof p.from === "string" && p.from.includes("@") ? p.from : undefined),
     text: str(p.text, p.body, msg.text, msg.body),
     message_id: str(p.message_id, msg.id, p.id),
     subject: str(p.subject, msg.subject),
@@ -137,12 +138,24 @@ export class FrontDoor {
       this.log({ tool: "deliver", event_id: a.event_id, kind: a.kind, virtual_now: a.virtual_now, payload });
       if (this.d.db.isKilled()) return { event_id: a.event_id, status: "ignored", summary: "stopped: the kill switch is on, nothing was done" };
       if (a.kind === "tick") return { event_id: a.event_id, status: "handled", summary: `clock at ${a.virtual_now ?? "unchanged"}` };
+      if (a.kind === "approval.decided") {
+        const d = approvalDecision(this.d.db, payload);
+        if (!d) {
+          this.notice(`door:${a.event_id}`, `The market sent approval.decided (${a.event_id}) for an approval we did not request or could not read; nothing was done.`);
+          return { event_id: a.event_id, status: "ignored", summary: "approval not recognised; recorded for the owner" };
+        }
+        // the same dedupe key as an owner command, so a decision made both ways is applied once
+        const ev = this.d.ingest("owner_decision", { ...d, market_event_id: a.event_id }, `decision:${d.approval_id}:${d.decision}`);
+        return { event_id: a.event_id, status: "accepted", ack: ev ?? undefined, summary: `${d.approval_id} ${d.decision}` };
+      }
       const kind = ROUTES[a.kind];
       if (!kind) {
         this.notice(`door:${a.event_id}`, `The market sent a ${a.kind} event (${a.event_id}) that no agent handles yet; it was recorded and nothing was done.`);
         return { event_id: a.event_id, status: "ignored", summary: `no handler for ${a.kind} yet; recorded for the owner` };
       }
       const queued = kind === "reply_received" ? mailToReply(payload) : { ...payload, market_kind: a.kind };
+      // a person who writes to us from the market, with their company, is a prospect: recorded so R9 can hold the thread
+      if (typeof queued.person_id === "string" && typeof queued.company_id === "string") addProspect(this.d.db, queued.person_id, queued.company_id, "market");
       const ev = this.d.ingest(kind, { ...queued, market_event_id: a.event_id }, `door:${a.event_id}`);
       return { event_id: a.event_id, status: "accepted", ack: ev ?? undefined, summary: `queued as ${kind}` };
     });

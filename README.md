@@ -38,6 +38,14 @@ virtual clock. Each answer is stored by tool and key, so a retried call gets the
 twice. `stop` turns the kill switch on. The world token stays in memory, never on disk. Raw events go, redacted, to
 `data/door/events.jsonl`. Event kinds with no handler yet are answered `ignored` and told to the owner.
 
+The world (`src/world.ts`): at the first sync after `start_session`, the world's `tools/list` is read and saved to
+`data/door/world-tools.json` (no token). Our tools are bound to the world's by name (mail, calendar, pipeline,
+delivery, approvals) and each argument by name from the world's schema. The action log is the outbox: each done
+action is pushed once, with its action key as the world's `idempotency_key`, retried with backoff, and the owner is
+told after the last failure. Pending approvals go to the world's approvals tool; `approval.decided` comes back as the
+owner's decision. Nothing is written while the kill switch is on. R15 (replacing R11) allows the market world's
+mail only while a market run is open.
+
 ## Branches
 
 - `main` is stable: every commit on it passes `npm run check`.

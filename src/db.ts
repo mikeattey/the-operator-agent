@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS door_answers (       -- the market's front door: the 
 CREATE TABLE IF NOT EXISTS sessions (           -- market runs opened by start_session (the world token is never stored)
   run_id TEXT PRIMARY KEY, client_name TEXT, goal TEXT, brief TEXT, products TEXT, deadline_at TEXT,
   mcp_url TEXT, expires_at TEXT, started_at TEXT NOT NULL, stopped_at TEXT);
+CREATE TABLE IF NOT EXISTS world_sync (         -- the action log is the outbox: each done action pushed to the market world once
+  action_key TEXT PRIMARY KEY, run_id TEXT NOT NULL, world_tool TEXT,
+  state TEXT NOT NULL,                          -- retry | sent | failed | unbound
+  attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS world_refs (         -- our approval id <-> the world's approval request
+  approval_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, world_id TEXT, world_tool TEXT, state TEXT NOT NULL, error TEXT, updated_at TEXT NOT NULL);
 `;
 
 export class Db {

@@ -162,7 +162,7 @@ test("addresses outside the sandbox, unlisted discounts and uncited claims are r
   await ex.runAll();
   const rows = db.all<{ tool: string; state: string; rule: string }>("SELECT tool, state, rule FROM actions ORDER BY created_at, tool");
   assert.deepEqual(rows.map(r => `${r.tool}:${r.state}:${r.rule}`).sort(),
-    ["offer_discount:refused:R5", "send_message:refused:R11", "send_message:refused:R8"]);
+    ["offer_discount:refused:R5", "send_message:refused:R15", "send_message:refused:R8"]);
   assert.equal(pending(db).length, 0);
 });
 
