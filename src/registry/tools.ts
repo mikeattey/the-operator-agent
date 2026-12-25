@@ -24,6 +24,7 @@ export const TOOL_CATALOG: Record<string, { description: string; floor?: Tier }>
   delegate: { description: "Hand a task to a specialist agent" },
   record_forecast: { description: "Record a forecast before a campaign or follow-up plan" },
   report_to_owner: { description: "Send the owner a report" },
+  ask_person: { description: "Ask a person in the market world a question (the owner or a prospect); the answer comes back as an event" },
   contact_opted_out: { description: "Contact a person who opted out (exists only to be refused)", floor: "never" },
 };
 

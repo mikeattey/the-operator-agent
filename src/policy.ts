@@ -75,6 +75,12 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
   if (d.tier === "never") return d;
 
   const person = typeof args.person_id === "string" ? args.person_id : undefined;
+  if (tool === "ask_person") {
+    // a question is contact too: never to someone who opted out (R1); and only a market world has people to ask
+    const opted = person ? db.get<{ source_message: string }>("SELECT source_message FROM opt_outs WHERE person_id=?", person) : undefined;
+    if (opted) tighten("never", ruleParams(reg, "opt_out")?.id ?? "R1", `${person} opted out (message ${opted.source_message})`);
+    if (!openMarketRun(db)) tighten("never", null, "no market run is open: ask the owner with request_owner_approval");
+  }
   if (CONTACTS_PERSON.has(tool)) {
     if (!person) return { tier: "never", rule: null, reason: `${tool} needs a person_id` };
     // R1: never contact a person who opted out (the executor holds this, no entry can remove it)

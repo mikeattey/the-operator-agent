@@ -45,6 +45,8 @@ class MarketWorld implements WorldConn {
       policy_list: { pages: [{ page_id: "pricing", title: "Pricing" }] },
       policy_read: { text: "Pilots are free for companies with fewer than 10 people. Product A pilot: $4,000." },
       teamchat_request_approval: { approval_id: "wap-1", status: "pending" },
+      view: { clock: "2026-12-22T09:00:00Z", people: [{ persona_id: "p_owner", role: "owner" }, { persona_id: "p1_cto", role: "CTO" }] },
+      ask_person: { answer: "The client must keep all data in the EU." },
     };
     return { content: [{ type: "text", text: JSON.stringify(answers[name] ?? { ok: true }) }] };
   }
@@ -60,7 +62,8 @@ function setup() {
   const ex = new Executor({ db, reg, model: new ScriptedModel(() => []), tracer: new Tracer(null) });
   const door = new FrontDoor({ db, reg, ingest: (k, p, key) => ex.ingest(k, p, key), version: "0.1.0", eventLog: null });
   const world = new MarketWorld();
-  const sync = new WorldSync({ db, connect: async () => world, toolsFile: null, log: () => {}, retryMs: 0, callOptions: { baseMs: 0, sleep: async () => {} } });
+  const sync = new WorldSync({ db, connect: async () => world, toolsFile: null, log: () => {}, retryMs: 0, callOptions: { baseMs: 0, sleep: async () => {} },
+    ingest: (k, p, key) => ex.ingest(k, p, key) });
   door.call("start_session", { run_id: "run-m", client_name: "Verified Delivery Sandbox", goal: { text: "Close P1" }, products: ["product-a"],
     world: { mcp_url: "https://world.example/mcp", operator_token: "swanrun.v1.secret" }, virtual_now: "2026-12-22T09:00:00Z" });
   addProspect(db, "p1_cto", "p1", "market");
@@ -150,4 +153,22 @@ test("the owner's id for calendar_list_slots is found in the world's view", asyn
   const { ownerIds } = await import("./world.js");
   assert.deepEqual(ownerIds({ people: [{ id: "p1_cto", role: "CTO" }, { id: "maya-owner", role: "Owner" }], clock: "x" }), ["maya-owner"]);
   assert.deepEqual(ownerIds({ calendar: { owner: "owner-dev" } }), ["owner-dev"]);
+});
+
+test("ask_person: the question goes to the world without a key, the answer comes back to the agent that asked, once; an opted-out person is never asked", async () => {
+  const { db, sync, action, calls, reg } = setup();
+  await sync.tick();
+  assert.equal(calls("calendar_list_slots")[0].owner, "p_owner", "the owner persona from the view is the calendar's owner");
+  const facts = defaultProviders(db, new Memory(db), reg).market_facts!({ agent: reg().agents.get("lead")!, event: { event_id: "e", kind: "goal_set", payload: {} }, form: "summary" });
+  assert.match(facts, /people you can ask \(ask_person\): p_owner \(owner\), p1_cto \(CTO\)/);
+  action("askp:p_owner:abc", "ask_person", { person_id: "p_owner", question: "What does the brief leave out?" }, "done", "lead");
+  await sync.tick();
+  assert.deepEqual(calls("ask_person"), [{ persona_id: "p_owner", question: "What does the brief leave out?" }]);
+  const ev = db.get<{ payload: string }>("SELECT payload FROM events WHERE kind='person_answered'")!;
+  assert.deepEqual(JSON.parse(ev.payload), { agent: "lead", person_id: "p_owner", question: "What does the brief leave out?", text: "The client must keep all data in the EU.", asked_in: "askp:p_owner:abc" });
+  await sync.tick();
+  assert.equal(calls("ask_person").length, 1, "asked once");
+  db.run("INSERT INTO opt_outs VALUES (?,?,?)", "p2_ops", "p2-optout", db.now());
+  assert.equal(decide(reg(), db, "lead", "ask_person", { person_id: "p2_ops", question: "Why?" }).rule, "R1");
+  assert.equal(decide(reg(), db, "lead", "ask_person", { person_id: "p_owner", question: "Why?" }).tier, "act");
 });

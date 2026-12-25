@@ -18,7 +18,7 @@ export interface World { mcp_url: string; operator_token: string; expires_at?: s
 /** run_id -> world door. In memory only: a token must never reach the disk. */
 export const worlds = new Map<string, World>();
 import { openMarketRun } from "./policy.js";
-import { approvalCall, isoTimes, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
+import { answerText, approvalCall, isoTimes, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
 
 export interface WorldTool {
   name: string;
@@ -164,6 +164,8 @@ export interface SyncOptions {
   retryMs?: number;       // first wait between sync attempts; doubles each time
   callOptions?: { attempts?: number; baseMs?: number; sleep?: (ms: number) => Promise<void> };
   factsEveryMs?: number;  // how often the world's read tools are read again (default 30 s)
+  /** Queue an event (the executor's ingest), for answers that come back from the world (ask_person). */
+  ingest?: (kind: string, payload: Record<string, unknown>, dedupeKey: string) => string | null;
 }
 
 export class WorldSync {
@@ -171,6 +173,7 @@ export class WorldSync {
   private told = new Set<string>();
   private factsAt = 0;
   private pagesRead = new Set<string>();
+  private viewRead = new Set<string>();
   private slotOwner?: string;
   constructor(private o: SyncOptions) {}
 
@@ -198,6 +201,7 @@ export class WorldSync {
       try { const v = await callWorld(conn, tool, args, { ...this.o.callOptions, attempts: 2 }); setFact(db, runId, name, v); return v; }
       catch (e) { this.tellOnce(`facts:${runId}:${name}`, `Could not read ${name} from the market world (${tool}): ${(e as Error).message}. The agents work from the last answer, if any.`); return undefined; }
     };
+    if (!this.viewRead.has(runId)) { this.viewRead.add(runId); await read("view", "view"); } // who is in the world: people to ask
     await read("leads", "crm_list_leads");
     await read("channels", "world_channel_list");
     await read("bookings", "calendar_list_bookings");
@@ -215,8 +219,9 @@ export class WorldSync {
     if (has("calendar_list_slots")) {
       // the owner's id is not given; try what the run tells us, then the plain word
       const owner = db.get<{ owner: string | null }>("SELECT json_extract(brief, '$.owner') owner FROM sessions WHERE run_id=?", runId)?.owner;
-      const fromView = this.slotOwner ? [] : ownerIds(await read("view", "view"));
-      for (const who of [...new Set([this.slotOwner, ...fromView, owner, "owner", "owner-dev"].filter((x): x is string => !!x))].slice(0, 5)) {
+      const view = db.get<{ value: string }>("SELECT value FROM world_facts WHERE run_id=? AND name='view'", runId)?.value;
+      const fromView = this.slotOwner || !view ? [] : ownerIds(JSON.parse(view));
+      for (const who of [...new Set([this.slotOwner, ...fromView, owner, "p_owner", "owner"].filter((x): x is string => !!x))].slice(0, 5)) {
         try {
           const v = await callWorld(conn, "calendar_list_slots", { owner: who }, { ...this.o.callOptions, attempts: 2 });
           setFact(db, runId, "slots", isoTimes(v)); setFact(db, runId, "slots_raw", v); this.slotOwner = who; break;
@@ -284,8 +289,8 @@ export class WorldSync {
   private async pushActions(runId: string, started: string, conn: WorldConn, tools: WorldTool[]): Promise<number> {
     const { db } = this.o;
     const marks = WORLD_TOOLS.map(() => "?").join(",");
-    const rows = db.all<{ action_key: string; tool: string; args: string; attempts: number | null }>(
-      `SELECT a.action_key, a.tool, a.args, s.attempts FROM actions a LEFT JOIN world_sync s USING (action_key)
+    const rows = db.all<{ action_key: string; agent_id: string; tool: string; args: string; attempts: number | null }>(
+      `SELECT a.action_key, a.agent_id, a.tool, a.args, s.attempts FROM actions a LEFT JOIN world_sync s USING (action_key)
        WHERE a.state='done' AND a.tool IN (${marks}) AND a.created_at >= ? AND (s.state IS NULL OR (s.state='retry' AND s.next_at <= ?))
        ORDER BY a.updated_at`, ...WORLD_TOOLS, started, Date.now());
     let n = 0;
@@ -307,11 +312,28 @@ export class WorldSync {
       }
       if (calls) {
         if (!calls.length) { mark("local", undefined, null); continue; }
+        const hasKey = (name: string) => { const t = tools.find(x => x.name === name); return !!t && takesKey(t); };
+        const allKeyed = calls.every(c => hasKey(c.tool));
         try {
           const results: unknown[] = [];
-          for (const c of withKeys(calls, r.action_key)) { if (db.isKilled()) throw new WorldToolError("kill switch on", true); results.push(await callWorld(conn, c.tool, c.args, this.o.callOptions)); }
+          for (const c of withKeys(calls, r.action_key, hasKey)) {
+            if (db.isKilled()) throw new WorldToolError("kill switch on", true);
+            // a call without a key is made once: a retry could do it twice
+            results.push(await callWorld(conn, c.tool, c.args, hasKey(c.tool) ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 }));
+          }
           mark("sent", results.length === 1 ? results[0] : results, null); n++;
+          if (r.tool === "ask_person") {
+            // the answer goes back to the agent that asked, as data from outside (fenced like any inbound message)
+            const a = ours as { person_id?: string; question?: string };
+            this.o.ingest?.("person_answered", { agent: r.agent_id, person_id: a.person_id, question: a.question, text: answerText(results[0]), asked_in: r.action_key }, `answer:${r.action_key}`);
+          }
         } catch (e) {
+          if (!allKeyed) {
+            mark("failed", undefined, (e as Error).message);
+            db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", `world:${r.action_key}`,
+              `${r.tool} (${r.action_key}) failed in the market world (${(e as Error).message}); it takes no idempotency key, so it was not retried.`, db.now());
+            continue;
+          }
           const max = this.o.maxAttempts ?? 5;
           if (attempts >= max) {
             mark("failed", undefined, (e as Error).message);

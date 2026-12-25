@@ -206,6 +206,14 @@ export const TOOLS: Record<string, ToolImpl> = {
     },
     summary: a => `Order ${a.product_id} for ${a.person_id} at ${a.amount}, starting ${a.start_week}: ${String(a.request_text ?? "").slice(0, 200)}`,
   },
+  ask_person: {
+    params: obj({ person_id: S("who to ask: a person id from market_facts (the owner persona, e.g. p_owner, or a prospect, e.g. p1_cto)"),
+      question: S("one clear question, with the context they need to answer it") }, ["person_id", "question"]),
+    // the same question to the same person is asked once; the answer comes back as a person_answered event
+    key: a => `askp:${str(a.person_id, "person_id")}:${short(str(a.question, "question"))}`,
+    execute: a => ({ asked: str(a.person_id, "person_id"), question: str(a.question, "question") }),
+    summary: a => `Ask ${a.person_id}: ${a.question}`,
+  },
   write_memory: {
     params: obj({ scope: { type: "string", enum: ["prospect", "work", "business"] }, subject: S("e.g. person:ines, company:fenwick"), kind: { type: "string", enum: ["fact", "preference", "request", "objection", "commitment", "event", "owner_edit", "lesson"] }, key: S("short name for what this is"), value: S("the content; no prices except in a commitment"), source: S("message id, run id or other source") }, ["scope", "subject", "kind", "key", "value", "source"]),
     // same entry from a retried run = same key; a changed value is a new entry that replaces the old one
