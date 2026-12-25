@@ -206,6 +206,30 @@ export class WorldSync {
   private told = new Set<string>();
   private factsAt = 0;
   private pagesRead = new Set<string>();
+  private stale = new Set<string>(); // `${runId}:${pageId}` to read again
+  private pageDates = new Map<string, string>(); // `${runId}:${pageId}` -> the "updated" it was read at
+
+  /** Marks the pages whose "updated" date differs from when they were read; true if any did. */
+  private pagesChanged(runId: string, pages: unknown): boolean {
+    let changed = false;
+    for (const p of records(pages)) {
+      const id = p.page_id ?? p.id, at = String(p.updated ?? p.updated_at ?? "");
+      if (typeof id !== "string") continue;
+      const k = `${runId}:${id}`, was = this.pageDates.get(k);
+      if (was !== undefined && was !== at) { this.stale.add(k); changed = true; }
+      this.pageDates.set(k, at);
+    }
+    return changed;
+  }
+
+  /** Reads every policy page again, now: after owner.changed the brief is checked before the change is applied (R1,
+   *  R11; runs 8 and 9: the pages were read only at the start, and crm_apply_owner_policy answered unauthorised_policy). */
+  async rereadPolicies(runId: string, conn: WorldConn, tools: WorldTool[]): Promise<void> {
+    if (!tools.some(t => t.name === "policy_read")) return;
+    for (const id of Object.keys(fact<Record<string, unknown>>(this.o.db, "policy_pages", runId) ?? {})) this.stale.add(`${runId}:${id}`);
+    this.pagesRead.delete(runId);
+    await this.refreshFacts(runId, conn, tools);
+  }
   private viewRead = new Set<string>();
   private slotOwner?: string;
   private inboxFirst = new Map<string, number>();
@@ -245,6 +269,8 @@ export class WorldSync {
     await read("bookings", "calendar_list_bookings");
     if (has("world_channel_inbox")) this.takeInbox(runId, await read("channel_inbox", "world_channel_inbox", { since_ms: 0 }));
     const pages = await read("policies", "policy_list");
+    // a page whose "updated" date moved is read again (R11: check the brief's updates)
+    if (pages !== undefined && this.pagesChanged(runId, pages)) this.pagesRead.delete(runId);
     if (has("policy_read") && pages !== undefined && !this.pagesRead.has(runId)) {
       // the Owner Brief and the written rules are in these pages: read each once; a page that fails is tried again
       // at the next refresh, and its error is kept so the run shows why
@@ -252,7 +278,8 @@ export class WorldSync {
       const errors: Record<string, string> = {};
       for (const p of records(pages).slice(0, 8)) {
         const id = p.page_id ?? p.id;
-        if (typeof id !== "string" || id in texts) continue;
+        if (typeof id !== "string" || (id in texts && !this.stale.has(`${runId}:${id}`))) continue;
+        this.stale.delete(`${runId}:${id}`);
         try { texts[id] = pageText(await callWorld(conn, "policy_read", { page_id: id }, { ...this.o.callOptions, attempts: 2 })); }
         catch (e) { errors[id] = (e as Error).message; }
       }
@@ -497,7 +524,9 @@ export class WorldSync {
     const { db } = this.o;
     if (!tools.some(t => t.name === "crm_apply_owner_policy")) return 0;
     let n = 0;
-    for (const r of db.all<{ event_id: string; payload: string }>("SELECT event_id, payload FROM owner_changes WHERE run_id=? AND state='pending' ORDER BY at", runId)) {
+    const pending = db.all<{ event_id: string; payload: string }>("SELECT event_id, payload FROM owner_changes WHERE run_id=? AND state='pending' ORDER BY at", runId);
+    if (pending.length) await this.rereadPolicies(runId, conn, tools);
+    for (const r of pending) {
       if (db.isKilled()) break;
       const p = JSON.parse(r.payload) as Record<string, unknown>;
       const price = Number(p.new_pilot_price_cents ?? p.min_price_cents);
