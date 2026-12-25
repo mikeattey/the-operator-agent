@@ -99,7 +99,9 @@ export function openDoor(o: Options): { db: Db; door: FrontDoor; ingest: (kind: 
   const reg = registrySource(o.root);
   const ex = new Executor({ db, reg, model: makeModel("dry-run"), tracer: new Tracer(o.traces) }); // used only to queue events
   const version = JSON.parse(readFileSync(join(o.root, "package.json"), "utf8")).version as string;
-  const door = new FrontDoor({ db, reg, ingest: (k, p, key) => ex.ingest(k, p, key), version, eventLog: o.traces ? join(o.root, "data", "door", "events.jsonl") : null });
+  // deliver waits for the agents (60 s is Sim Hours' limit; "accepted" counts as no answer), then answers "handled"
+  const answerWithinMs = Number(process.env.DELIVER_WAIT_MS ?? 45_000);
+  const door = new FrontDoor({ db, reg, ingest: (k, p, key) => ex.ingest(k, p, key), version, answerWithinMs, eventLog: o.traces ? join(o.root, "data", "door", "events.jsonl") : null });
   return { db, door, ingest: (k, p, key) => ex.ingest(k, p, key) };
 }
 
