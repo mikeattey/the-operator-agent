@@ -195,3 +195,14 @@ test("inbound text is fenced as data and cannot close its fence", async () => {
   assert.ok(ctx.context!.sources.some(s => s.source === "inbound_message" && s.tokens > 0), "trace records what entered and its size");
   assert.ok(ctx.context!.missing.includes("evidence_index"), "trace records recipe sources with no provider yet");
 });
+
+test("an action that needs a person and names none, taken while answering a message, is about the sender (run 9)", async () => {
+  const { db, ex } = setup((agent) => agent.id === "conversation"
+    ? [{ tool: "hand_to_owner", reason: "air-gap is not offered", args: { reason: "needs air-gapped on-prem, which we do not offer" } }] : []);
+  ex.ingest("reply_received", { person_id: "p1", company_id: "acme", text: "Do you support air-gapped on-prem?" }, "p1-airgap");
+  await ex.runAll();
+  const row = db.get<{ action_key: string; state: string }>("SELECT action_key, state FROM actions WHERE tool='hand_to_owner'");
+  assert.ok(row && !row.action_key.includes("bad-args"), JSON.stringify(row));
+  assert.match(row!.action_key, /^handoff:p1:/);
+  assert.equal(db.get<{ agent_id: string }>("SELECT agent_id FROM company_threads WHERE company_id='acme'")?.agent_id, "owner");
+});

@@ -375,8 +375,21 @@ export class Executor {
     this.saveRun(runId, "done", cp);
   }
 
+  /** An action that needs a person_id and names none, taken while answering a person's message, is about that person
+   *  (run 9: hand_to_owner for P3's air-gap mail came without person_id, failed, and was done two days late). */
+  private withReplyPerson(runId: string, pa: ProposedAction): ProposedAction {
+    if (typeof pa.args.person_id === "string" && pa.args.person_id) return pa;
+    const required = (this.tools[pa.tool]?.params as { required?: string[] } | undefined)?.required ?? [];
+    if (!required.includes("person_id")) return pa;
+    const ev = this.db.get<{ kind: string; payload: string }>("SELECT e.kind, e.payload FROM runs r JOIN events e ON e.event_id=r.event_id WHERE r.run_id=?", runId);
+    if (ev?.kind !== "reply_received") return pa;
+    const person = (JSON.parse(ev.payload) as { person_id?: unknown }).person_id;
+    return typeof person === "string" && person ? { ...pa, args: { ...pa.args, person_id: person } } : pa;
+  }
+
   private async handleProposed(runId: string, agent: Agent, pa: ProposedAction, index: number, base: Record<string, unknown>): Promise<"continue" | "wait"> {
     const impl = this.tools[pa.tool];
+    pa = this.withReplyPerson(runId, pa);
     let key: string;
     try { key = impl ? impl.key(pa.args, this.toolCtx(runId, agent.id)) : `${runId}:${index}:${pa.tool}`; }
     catch (e) { key = `${runId}:${index}:${pa.tool}:bad-args`; pa = { ...pa, reason: `${pa.reason} [${(e as Error).message}]` }; }
