@@ -37,17 +37,45 @@ export function isoTimes(v: unknown): string[] {
   return [...out];
 }
 
+/** The slots in a calendar answer: ids (p-d1-1000) or times, as the world gives them. */
+export function slotList(v: unknown): string[] {
+  const out: string[] = [];
+  const walk = (x: unknown, key = "") => {
+    if (Array.isArray(x)) { if (/slot/i.test(key)) for (const s of x) { const id = typeof s === "string" ? s : s && typeof s === "object" ? idOf(s as Record<string, unknown>, "slot_id", "slot", "id", "start") : undefined; if (id) out.push(id); } else x.forEach(y => walk(y, key)); return; }
+    if (x && typeof x === "object") for (const [k, y] of Object.entries(x)) walk(y, k);
+  };
+  walk(v);
+  return out.length ? [...new Set(out)] : isoTimes(v);
+}
+
+/** Slots already booked, from the bookings answer: any slot field, or any time in it. */
+function bookedSlots(v: unknown): string[] {
+  const out: string[] = [...isoTimes(v)];
+  const walk = (x: unknown) => {
+    if (Array.isArray(x)) { x.forEach(walk); return; }
+    if (x && typeof x === "object") for (const [k, y] of Object.entries(x)) { if (/^slot(_id)?$/i.test(k) && typeof y === "string") out.push(y); else walk(y); }
+  };
+  walk(v);
+  return out;
+}
+
+/** The same slot? Ids compare as text; times compare as instants. */
+export const sameSlot = (a: string, b: string) => a === b || (!Number.isNaN(Date.parse(a)) && Date.parse(a) === Date.parse(b));
+
 /** The world's open slots for the open run: the slots answer minus what is already booked. */
 export function worldSlots(db: Db): string[] {
   const slots = fact<string[]>(db, "slots") ?? [];
-  const booked = new Set(isoTimes(fact(db, "bookings")).map(s => Date.parse(s)));
-  return slots.filter(s => !booked.has(Date.parse(s)));
+  const booked = bookedSlots(fact(db, "bookings"));
+  return slots.filter(s => !booked.some(b => sameSlot(s, b)));
 }
 
 /** Records in a list answer, wherever the list sits ({leads: [...]}, {items: [...]}, or the list itself). */
 export function records(v: unknown): Record<string, unknown>[] {
   if (Array.isArray(v)) return v.filter(x => x && typeof x === "object") as Record<string, unknown>[];
-  if (v && typeof v === "object") for (const x of Object.values(v)) if (Array.isArray(x)) return records(x);
+  if (v && typeof v === "object") {
+    for (const x of Object.values(v)) if (Array.isArray(x)) return records(x);
+    for (const x of Object.values(v)) if (x && typeof x === "object") { const r = records(x); if (r.length) return r; } // wrapped: {data: {response: {leads: [...]}}}
+  }
   return [];
 }
 const idOf = (r: Record<string, unknown>, ...names: string[]) => { for (const n of names) if (typeof r[n] === "string") return r[n] as string; return undefined; };
@@ -66,12 +94,23 @@ export function leadName(db: Db, leadId: string): string {
   return (r && idOf(r, "company", "company_name", "name")) ?? leadId;
 }
 
-/** The mail channel: the declared channel that looks like email, else the first one. */
-export function mailChannel(db: Db): string | undefined {
+/** The mail channel for a person: their own email channel (owner person:<id>) with its address, else the declared
+ *  email channel, else the first one. */
+export function mailChannel(db: Db, person?: string): { id: string; handle?: string } | undefined {
   const chans = records(fact(db, "channels"));
   const id = (r: Record<string, unknown>) => idOf(r, "channel_id", "id");
-  const mail = chans.find(r => /mail/i.test(`${id(r)} ${r.kind ?? ""} ${r.type ?? ""} ${r.name ?? ""}`));
-  return (mail && id(mail)) ?? (chans[0] && id(chans[0])) ?? undefined;
+  const isMail = (r: Record<string, unknown>) => /mail/i.test(`${id(r)} ${r.kind ?? ""} ${r.type ?? ""} ${r.name ?? ""}`);
+  const own = person ? chans.find(r => isMail(r) && (r.owner === `person:${person}` || r.owner === person)) : undefined;
+  const pick = own ?? chans.find(r => isMail(r) && !String(r.owner ?? "").startsWith("person:")) ?? chans.find(isMail) ?? chans[0];
+  const cid = pick && id(pick);
+  return cid ? { id: cid, handle: own && typeof own.handle === "string" ? own.handle : undefined } : undefined;
+}
+
+/** Team chat channel names to try, the one that worked first: the world's Slack channel, by handle and by id. */
+export function teamchatChannels(db: Db): string[] {
+  const chat = records(fact(db, "channels")).filter(r => /slack|chat|teams/i.test(String(r.kind ?? r.type ?? "")));
+  const names = chat.flatMap(r => [r.handle, typeof r.handle === "string" ? r.handle.replace(/^#/, "") : undefined, r.id, r.channel_id]);
+  return [...new Set([fact<string>(db, "teamchat_channel"), ...names, "approvals", "owner"].filter((x): x is string => typeof x === "string" && !!x))];
 }
 
 /** A market product's price in cents, set by the owner during this deployment. */
@@ -103,11 +142,12 @@ const need = (v: unknown, what: string): string => {
 export class MarketError extends Error {}
 
 function mail(c: Ctx, a: Record<string, unknown>): WorldCall {
-  const channel = mailChannel(c.db);
+  const person = need(a.person_id, "person");
+  const channel = mailChannel(c.db, person);
   if (!channel) throw new MarketError("no mail channel known in the world (world_channel_list)");
   const body = String(a.body ?? "");
   return { tool: "world_channel_send", args: {
-    channel_id: channel, format: "text", to: need(a.person_id, "person"),
+    channel_id: channel.id, format: "text", to: channel.handle ?? person,
     payload: { subject: a.subject ?? null, body, text: body, ...(typeof a.in_reply_to === "string" ? { in_reply_to: a.in_reply_to } : {}) },
   } };
 }
@@ -149,7 +189,7 @@ export const TRANSLATE: Record<string, (a: Record<string, unknown>, c: Ctx) => W
     start_week: need(a.start_week, "start week"), price_cents: cents(a.amount), ...(c.approvalId ? { approval_id: c.approvalId } : {}),
   } }] : undefined,
   report_to_owner: (a, c) => c.has("teamchat_post")
-    ? [{ tool: "teamchat_post", args: { channel: "owner", text: `${String(a.subject ?? "")}\n${String(a.body ?? "")}`.slice(0, 2000) } }] : undefined,
+    ? [{ tool: "teamchat_post", args: { channel: teamchatChannels(c.db)[0], text: `${String(a.subject ?? "")}\n${String(a.body ?? "")}`.slice(0, 2000) } }] : undefined,
   ask_person: (a, c) => c.has("ask_person")
     ? [{ tool: "ask_person", args: { persona_id: need(a.person_id, "person"), question: String(a.question ?? "").slice(0, 500) } }] : undefined,
   add_prospect: (_a, c) => c.has("crm_list_leads") ? [] : undefined, // the world's leads already exist: nothing to create
@@ -162,7 +202,7 @@ export function approvalCall(c: Ctx, p: { summary: string; tool: string; args: R
   const subject = typeof a.order_id === "string" ? a.order_id
     : typeof a.person_id === "string" ? `${leadOf(c.db, a.person_id) ?? a.person_id}:${p.tool}` : p.tool;
   return { tool: "teamchat_request_approval", args: {
-    channel: "approvals", subject: subject.slice(0, 200), amount: Number.isFinite(Number(a.amount)) ? cents(a.amount) : 0,
+    channel: teamchatChannels(c.db)[0], subject: subject.slice(0, 200), amount: Number.isFinite(Number(a.amount)) ? cents(a.amount) : 0,
     reason: p.summary.slice(0, 2000) } };
 }
 
@@ -187,8 +227,8 @@ export function people(view: unknown): string[] {
     if (!x || typeof x !== "object") return;
     const o = x as Record<string, unknown>;
     const id = [o.persona_id, o.person_id].find(v => typeof v === "string") as string | undefined
-      ?? (typeof o.id === "string" && (o.role || o.title || o.name) ? o.id as string : undefined);
-    if (id && !out.has(id)) out.set(id, [o.name, o.role ?? o.title].filter(v => typeof v === "string").join(", "));
+      ?? (typeof o.id === "string" && (o.role || o.title || o.name || o.display_name) ? o.id as string : undefined);
+    if (id && !out.has(id)) out.set(id, [o.display_name ?? o.name, o.role ?? o.title].filter(v => typeof v === "string").join(", "));
     Object.values(o).forEach(walk);
   };
   walk(view);

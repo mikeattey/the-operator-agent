@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import type { Db } from "./db.js";
 import type { Memory, Kind, Scope } from "./memory.js";
 import type { Registry } from "./registry/load.js";
+import { slotKey } from "./policy.js";
 
 export interface ToolCtx {
   db: Db; reg: Registry; memory: Memory; runId: string; agentId: string;
@@ -121,10 +122,10 @@ export const TOOLS: Record<string, ToolImpl> = {
     },
   },
   book_call: {
-    params: obj({ person_id: PERSON, to: TO, slot: S("one of the owner's open slots, exactly as listed (UTC, ISO 8601)"), subject: S("subject line"), body: S("the invitation: time, length, what the call is for") }, ["person_id", "to", "slot", "subject", "body"]),
+    params: obj({ person_id: PERSON, to: TO, slot: S("one of the owner's open slots, exactly as listed (a time in UTC, or a slot id such as p-d1-1000)"), subject: S("subject line"), body: S("the invitation: time, length, what the call is for") }, ["person_id", "to", "slot", "subject", "body"]),
     key: a => `call:${str(a.person_id, "person_id")}:${str(a.slot, "slot")}`,
     execute: (a, key, c) => {
-      const person = str(a.person_id, "person_id"), slot = new Date(str(a.slot, "slot")).toISOString();
+      const person = str(a.person_id, "person_id"), slot = slotKey(str(a.slot, "slot"));
       const company = c.db.get<{ company_id: string }>("SELECT company_id FROM prospects WHERE person_id=?", person)?.company_id ?? null;
       c.db.run("INSERT INTO calls VALUES (?,?,?,?,?,?)", slot, person, company, c.agentId, key, c.db.now()); // the slot is the key: never booked twice
       const sent = sandboxSend(c.db, { key, person_id: person, to: str(a.to, "to"), subject: a.subject as string | undefined, body: str(a.body, "body") });

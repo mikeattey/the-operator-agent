@@ -62,6 +62,9 @@ export function openMarketRun(db: Db): string | null {
   return db.get<{ run_id: string }>("SELECT run_id FROM sessions WHERE stopped_at IS NULL ORDER BY started_at DESC, rowid DESC LIMIT 1")?.run_id ?? null;
 }
 
+/** How a slot is stored: a time as its ISO instant, an id as it is. */
+export const slotKey = (slot: string) => Number.isNaN(Date.parse(slot)) ? slot : new Date(slot).toISOString();
+
 function ruleParams(reg: Registry, kind: string) {
   return reg.rules.find(r => r.enforcement.kind === kind);
 }
@@ -176,12 +179,13 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
     const owner = [...reg.owners.values()][0];
     const slot = String(args.slot ?? "");
     const at = Date.parse(slot);
-    const open = (owner?.open_slots ?? []).some(s => Date.parse(s) === at);
+    // a slot is a time (ISO 8601) or, in a market world, an id (p-d1-1000): ids compare as text
+    const open = !!slot && (owner?.open_slots ?? []).some(s => s === slot || (!Number.isNaN(at) && Date.parse(s) === at));
     if (!owner?.open_slots.length) tighten("never", r14, "the owner has no open slots: hand to the owner instead");
-    else if (Number.isNaN(at) || !open) tighten("never", r14, `${slot || "(no slot)"} is not one of the owner's open slots`);
-    else if (at <= Date.parse(db.now())) tighten("never", r14, `${slot} is in the past`);
+    else if (!open) tighten("never", r14, `${slot || "(no slot)"} is not one of the owner's open slots`);
+    else if (!Number.isNaN(at) && at <= Date.parse(db.now())) tighten("never", r14, `${slot} is in the past`);
     else {
-      const taken = db.get<{ person_id: string }>("SELECT person_id FROM calls WHERE slot=?", new Date(at).toISOString());
+      const taken = db.get<{ person_id: string }>("SELECT person_id FROM calls WHERE slot=?", slotKey(slot));
       if (taken) tighten("never", r14, `${slot} is already booked (${taken.person_id})`);
     }
   }

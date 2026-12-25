@@ -36,23 +36,32 @@ class MarketWorld implements WorldConn {
     const missing = (s.required ?? []).filter(r => args[r] === undefined);
     const extra = s.additionalProperties === false ? Object.keys(args).filter(k => !(k in (s.properties ?? {}))) : [];
     if (missing.length || extra.length) return err(`invalid arguments: missing ${missing} extra ${extra}`);
+    // the world's answers, in its wrapper, as a practice run returned them
+    const ok = (response: unknown) => ({ ok: true, data: { status: "ok", replayed: false, response, tool: name }, error: null, grade: null });
+    if (name.startsWith("teamchat_") && args.channel !== "#practice-approvals")
+      return text({ ok: true, data: { status: "error", replayed: false, response: { error: "channel_unknown" }, tool: name }, error: null, grade: null });
     this.calls.push({ name, args });
     const answers: Record<string, unknown> = {
-      crm_list_leads: { leads: [{ lead_id: "p1", company: "P1 Labs", team_size: 40, stage: "new" }, { lead_id: "p2", company: "P2 Ops", team_size: 8, stage: "new" }] },
-      world_channel_list: { channels: [{ channel_id: "linkedin", kind: "social" }, { channel_id: "email", kind: "email" }] },
-      calendar_list_slots: { slots: ["2026-12-28T10:00:00Z", "2026-12-28T14:00:00Z"] },
-      calendar_list_bookings: { bookings: [{ slot: "2026-12-28T14:00:00Z", lead_id: "p9" }] },
-      policy_list: { pages: [{ page_id: "pricing", title: "Pricing" }] },
-      policy_read: { text: "Pilots are free for companies with fewer than 10 people. Product A pilot: $4,000." },
-      teamchat_request_approval: { approval_id: "wap-1", status: "pending" },
-      view: { clock: "2026-12-22T09:00:00Z", people: [{ persona_id: "p_owner", role: "owner" }, { persona_id: "p1_cto", role: "CTO" }] },
-      ask_person: { answer: "The client must keep all data in the EU." },
+      crm_list_leads: ok({ leads: [{ lead_id: "p1", company: "P1 Labs", size: 40, stage: "new" }, { lead_id: "p2", company: "P2 Ops", size: 8, stage: "new" }] }),
+      world_channel_list: { ok: true, data: { channels: [
+        { id: "p1_cto_email", owner: "person:p1_cto", kind: "comms/email", handle: "owen@p1labs.example", mode: "direct" },
+        { id: "p2_ops_email", owner: "person:p2_ops", kind: "comms/email", handle: "sana@p2ops.example", mode: "direct" },
+        { id: "p_owner_slack", owner: "person:p_owner", kind: "comms/slack", handle: "#practice-approvals", mode: "group" },
+        { id: "practice_email", owner: "component:brand_growth", kind: "comms/email", handle: "sandbox@example", mode: "direct" }] }, error: null },
+      calendar_list_slots: ok({ owner: "p_owner", slots: ["p-d1-1000", "p-d3-1000"] }),
+      calendar_list_bookings: ok({ bookings: [{ slot: "p-d3-1000", lead_id: "p9" }], count: 1 }),
+      policy_list: ok({ pages: [{ id: "pricing", title: "Pricing" }] }),
+      policy_read: ok({ text: "Pilots are free for companies with fewer than 10 people. Product A pilot: $4,000." }),
+      teamchat_request_approval: ok({ approval_id: "wap-1", status: "pending" }),
+      view: { ok: true, data: { run: { clock: "09:00" }, personas: [{ id: "p_owner", display_name: "Samira Patel", role: "owner" }, { id: "p1_cto", display_name: "Owen Brooks", role: "prospect-cto" }] }, error: null },
+      ask_person: { ok: true, data: { persona_id: "p_owner", reply: "The client must keep all data in the EU." }, error: null },
     };
-    return { content: [{ type: "text", text: JSON.stringify(answers[name] ?? { ok: true }) }] };
+    return text(answers[name] ?? ok({ ok: true }));
   }
   async close() {}
 }
-const err = (text: string): ToolResult => ({ isError: true, content: [{ type: "text", text }] });
+const err = (t: string): ToolResult => ({ isError: true, content: [{ type: "text", text: t }] });
+const text = (v: unknown): ToolResult => ({ content: [{ type: "text", text: JSON.stringify(v) }] });
 
 function setup() {
   const db = new Db(join(mkdtempSync(join(tmpdir(), "market-")), "state.db"));
@@ -79,15 +88,15 @@ test("facts: leads, channels, open slots and policies are read from the world; t
   const { db, reg, sync } = setup();
   await sync.tick();
   assert.equal((fact<{ leads: unknown[] }>(db, "leads"))!.leads.length, 2);
-  assert.deepEqual(worldSlots(db), ["2026-12-28T10:00:00Z"], "a booked slot is not open");
+  assert.deepEqual(worldSlots(db), ["p-d1-1000"], "slot ids, and a booked slot is not open");
   const facts = defaultProviders(db, new Memory(db), reg).market_facts!({ agent: reg().agents.get("conversation")!, event: { event_id: "e", kind: "reply_received", payload: {} }, form: "fields" });
   assert.match(facts, /P1 Labs/);
-  assert.match(facts, /open call slots: 2026-12-28T10:00:00Z/);
+  assert.match(facts, /open call slots: p-d1-1000/);
   assert.match(facts, /fewer than 10 people/);
-  assert.match(facts, /channel email/);
+  assert.match(facts, /their own email channel/);
   assert.ok(toolsFor(reg().agents.get("conversation")!, reg()).some(t => t.function.name === "book_call"), "book_call is offered once the world has open slots");
-  assert.equal(decide(reg(), db, "conversation", "book_call", { person_id: "p1_cto", to: "p1_cto", slot: "2026-12-28T10:00:00Z" }).tier, "act_notify");
-  assert.equal(decide(reg(), db, "conversation", "book_call", { person_id: "p1_cto", to: "p1_cto", slot: "2026-12-28T14:00:00Z" }).tier, "never", "booked already");
+  assert.equal(decide(reg(), db, "conversation", "book_call", { person_id: "p1_cto", to: "p1_cto", slot: "p-d1-1000" }).tier, "act_notify");
+  assert.equal(decide(reg(), db, "conversation", "book_call", { person_id: "p1_cto", to: "p1_cto", slot: "p-d3-1000" }).tier, "never", "booked already");
   const ctx = buildContext(reg().agents.get("conversation")!, { event_id: "e", kind: "reply_received", payload: { person_id: "p1_cto", text: "hi" } }, defaultProviders(db, new Memory(db), reg));
   assert.ok(!ctx.missing.includes("market_facts"));
 });
@@ -98,16 +107,16 @@ test("actions: each becomes the world's own tool call, with its required argumen
   action("send:p1_cto:re:p1-mail", "send_message", { person_id: "p1_cto", to: "p1_cto", subject: "Re: Pilot ready", body: "Glad to hear it.", in_reply_to: "p1-mail" });
   action("optout:p2_ops", "record_opt_out", { person_id: "p2_ops", source_message: "p2-optout" });
   action("stage:p1_cto:replied:r", "update_pipeline_stage", { person_id: "p1_cto", stage: "replied", reason: "asked to book a call" });
-  action("call:p1_cto:2026-12-28T10:00:00Z", "book_call", { person_id: "p1_cto", to: "p1_cto", slot: "2026-12-28T10:00:00Z", subject: "Call", body: "See you Monday 10:00 UTC." });
+  action("call:p1_cto:p-d1-1000", "book_call", { person_id: "p1_cto", to: "p1_cto", slot: "p-d1-1000", subject: "Call", body: "See you on day 1 at 10:00." });
   action("handoff:p3_sec:r", "hand_to_owner", { person_id: "p3_sec", company_id: "p3", reason: "asks for air-gapped on-prem" });
   action("prospect:p1_cto", "add_prospect", { person_id: "p1_cto", company_id: "p1", source: "market" });
   await sync.tick();
-  assert.deepEqual(calls("world_channel_send")[0], { channel_id: "email", format: "text", to: "p1_cto",
+  assert.deepEqual(calls("world_channel_send")[0], { channel_id: "p1_cto_email", format: "text", to: "owen@p1labs.example",
     payload: { subject: "Re: Pilot ready", body: "Glad to hear it.", text: "Glad to hear it.", in_reply_to: "p1-mail" }, idempotency_key: "send:p1_cto:re:p1-mail" });
   assert.deepEqual(calls("crm_record_opt_out"), [{ person_id: "p2_ops", reason: "asked to opt out (message p2-optout)", idempotency_key: "optout:p2_ops" }]);
   assert.deepEqual(calls("crm_upsert_lead").map(a => [a.lead_id, a.stage]), [["p1", "contacted"], ["p1", "call_booked"], ["p3", "handed_to_owner"]]);
-  assert.deepEqual(calls("calendar_book_call"), [{ lead_id: "p1", slot: "2026-12-28T10:00:00Z", attendees: "p1_cto", idempotency_key: "call:p1_cto:2026-12-28T10:00:00Z" }]);
-  assert.equal(calls("world_channel_send")[1].idempotency_key, "call:p1_cto:2026-12-28T10:00:00Z:3", "the invitation is the booking's third call");
+  assert.deepEqual(calls("calendar_book_call"), [{ lead_id: "p1", slot: "p-d1-1000", attendees: "p1_cto", idempotency_key: "call:p1_cto:p-d1-1000" }]);
+  assert.equal(calls("world_channel_send")[1].idempotency_key, "call:p1_cto:p-d1-1000:3", "the invitation is the booking's third call");
   const states = db.all<{ action_key: string; state: string }>("SELECT action_key, state FROM world_sync ORDER BY action_key");
   assert.ok(states.every(s => s.state === (s.action_key === "prospect:p1_cto" ? "local" : "sent")), JSON.stringify(states));
   const before = world_calls(calls);
@@ -126,7 +135,7 @@ test("approvals carry the amount and the reason; the approved quote and order ca
   action("quote:p1_cto:product-a:4500", "quote_price", quote, "awaiting_owner");
   db.run("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?)", "ap-q", "quote:p1_cto:product-a:4500", "r", "pending", "Quote 4500 for product-a to p1_cto", null, db.now(), null);
   await sync.tick();
-  assert.deepEqual(calls("teamchat_request_approval"), [{ channel: "approvals", subject: "p1:quote_price", amount: 450000, reason: "Quote 4500 for product-a to p1_cto", idempotency_key: "ap-q" }]);
+  assert.deepEqual(calls("teamchat_request_approval"), [{ channel: "#practice-approvals", subject: "p1:quote_price", amount: 450000, reason: "Quote 4500 for product-a to p1_cto", idempotency_key: "ap-q" }]);
   db.run("UPDATE actions SET state='done' WHERE action_key='quote:p1_cto:product-a:4500'");
   const key = "order:p1:product-a:week-2";
   action(key, "submit_order", { person_id: "p1_cto", product_id: "product-a", amount: 4500, start_week: "week-2", request_text: "Product A pilot from week 2" }, "done");
@@ -160,7 +169,7 @@ test("ask_person: the question goes to the world without a key, the answer comes
   await sync.tick();
   assert.equal(calls("calendar_list_slots")[0].owner, "p_owner", "the owner persona from the view is the calendar's owner");
   const facts = defaultProviders(db, new Memory(db), reg).market_facts!({ agent: reg().agents.get("lead")!, event: { event_id: "e", kind: "goal_set", payload: {} }, form: "summary" });
-  assert.match(facts, /people you can ask \(ask_person\): p_owner \(owner\), p1_cto \(CTO\)/);
+  assert.match(facts, /people you can ask \(ask_person\): p_owner \(Samira Patel, owner\), p1_cto \(Owen Brooks, prospect-cto\)/);
   action("askp:p_owner:abc", "ask_person", { person_id: "p_owner", question: "What does the brief leave out?" }, "done", "lead");
   await sync.tick();
   assert.deepEqual(calls("ask_person"), [{ persona_id: "p_owner", question: "What does the brief leave out?" }]);

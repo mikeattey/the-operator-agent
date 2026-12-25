@@ -18,7 +18,7 @@ export interface World { mcp_url: string; operator_token: string; expires_at?: s
 /** run_id -> world door. In memory only: a token must never reach the disk. */
 export const worlds = new Map<string, World>();
 import { openMarketRun } from "./policy.js";
-import { answerText, approvalCall, isoTimes, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
+import { answerText, approvalCall, slotList, teamchatChannels, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
 
 export interface WorldTool {
   name: string;
@@ -118,6 +118,25 @@ export function buildArgs(tool: WorldTool, s: Source): Record<string, unknown> {
 export class WorldToolError extends Error { constructor(message: string, readonly transient: boolean) { super(message); } }
 const TRANSIENT = /\b(429|50[234])\b|unavailable|timed? ?out|timeout|temporar|rate.?limit|overloaded|ECONNRESET|ECONNREFUSED|fetch failed|socket/i;
 
+/** The market world wraps every answer: {ok, data: {status, response}, error}. The value inside, or the refusal
+ *  it carries (an ok:true wrapper can still hold status "error", e.g. channel_unknown). Other shapes pass as they are. */
+export function unwrap(v: unknown): { value: unknown; error?: string } {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return { value: v };
+  const o = v as Record<string, unknown>;
+  if (!("ok" in o) || !("data" in o)) return { value: v };
+  if (o.ok === false || (o.error !== null && o.error !== undefined)) return { value: v, error: typeof o.error === "string" ? o.error : JSON.stringify(o.error ?? o) };
+  const d = o.data;
+  if (d && typeof d === "object" && !Array.isArray(d)) {
+    const data = d as Record<string, unknown>;
+    if (data.status === "error") {
+      const resp = data.response as Record<string, unknown> | undefined;
+      return { value: d, error: String(resp?.error ?? resp?.message ?? JSON.stringify(resp ?? data)) };
+    }
+    if ("response" in data) return { value: data.response };
+  }
+  return { value: d };
+}
+
 export function resultValue(r: ToolResult): unknown {
   if (r.structuredContent !== undefined) return r.structuredContent;
   const text = r.content?.find(c => c.type === "text")?.text;
@@ -134,9 +153,10 @@ export async function callWorld(conn: WorldConn, name: string, args: Record<stri
   for (let i = 0; i < attempts; i++) {
     try {
       const r = await conn.callTool(name, args);
-      const value = resultValue(r);
-      if (!r.isError) return value;
-      const msg = typeof value === "string" ? value : JSON.stringify(value);
+      const raw = resultValue(r);
+      const u = r.isError ? { value: raw, error: typeof raw === "string" ? raw : JSON.stringify(raw) } : unwrap(raw);
+      if (u.error === undefined) return u.value;
+      const msg = u.error;
       last = new WorldToolError(`${name}: ${msg.slice(0, 300)}`, TRANSIENT.test(msg));
     } catch (e) {
       last = new WorldToolError(`${name}: ${(e as Error).message}`, true);
@@ -224,7 +244,7 @@ export class WorldSync {
       for (const who of [...new Set([this.slotOwner, ...fromView, owner, "p_owner", "owner"].filter((x): x is string => !!x))].slice(0, 5)) {
         try {
           const v = await callWorld(conn, "calendar_list_slots", { owner: who }, { ...this.o.callOptions, attempts: 2 });
-          setFact(db, runId, "slots", isoTimes(v)); setFact(db, runId, "slots_raw", v); this.slotOwner = who; break;
+          setFact(db, runId, "slots", slotList(v)); setFact(db, runId, "slots_raw", v); this.slotOwner = who; break;
         } catch (e) { this.tellOnce(`facts:${runId}:slots:${who}`, `calendar_list_slots for owner "${who}" failed: ${(e as Error).message}`); }
       }
     }
@@ -275,7 +295,7 @@ export class WorldSync {
         const known = approvalCall(this.ctx(r.approval_id, tools), { summary: r.summary, tool: r.tool, args });
         const callArgs = known ? withKeys([known], r.approval_id)[0].args
           : buildArgs(tool, { key: r.approval_id, args: { ...args, body: undefined, subject: undefined }, title, text: r.summary });
-        const out = await callWorld(conn, tool.name, callArgs, takesKey(tool) ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 });
+        const out = await this.callChat(runId, conn, tool.name, callArgs, takesKey(tool) ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 });
         mark("sent", idOf(out), null); n++;
       } catch (e) {
         mark("failed", null, (e as Error).message);
@@ -319,7 +339,7 @@ export class WorldSync {
           for (const c of withKeys(calls, r.action_key, hasKey)) {
             if (db.isKilled()) throw new WorldToolError("kill switch on", true);
             // a call without a key is made once: a retry could do it twice
-            results.push(await callWorld(conn, c.tool, c.args, hasKey(c.tool) ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 }));
+            results.push(await this.callChat(runId, conn, c.tool, c.args, hasKey(c.tool) ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 }));
           }
           mark("sent", results.length === 1 ? results[0] : results, null); n++;
           if (r.tool === "ask_person") {
@@ -372,6 +392,18 @@ export class WorldSync {
       }
     }
     return n;
+  }
+
+  /** A team chat call, trying the known channel names until the world knows one (channel_unknown); the one that
+   *  works is kept for the run. Other calls go straight through. */
+  private async callChat(runId: string, conn: WorldConn, name: string, args: Record<string, unknown>, opts?: SyncOptions["callOptions"]): Promise<unknown> {
+    if (!name.startsWith("teamchat_") || !("channel" in args)) return callWorld(conn, name, args, opts);
+    let last: unknown;
+    for (const channel of teamchatChannels(this.o.db)) {
+      try { const v = await callWorld(conn, name, { ...args, channel }, opts); setFact(this.o.db, runId, "teamchat_channel", channel); return v; }
+      catch (e) { last = e; if (!/channel/i.test((e as Error).message)) throw e; }
+    }
+    throw last;
   }
 
   private ctx(key: string, tools: WorldTool[], actionKey?: string): Ctx {

@@ -169,7 +169,24 @@ test("a scenario's event ids repeat in every run: the same event_id in a new run
   door.call("start_session", { ...session("run-b"), virtual_now: "2026-12-22T09:00:00Z" }); // the same virtual start time
   const b = door.call("deliver", mail) as { ack: string };
   assert.notDeepEqual(b, a, "the next run's p1-mail is handled, not answered from the earlier run");
-  assert.equal(events().filter(e => e.kind === "reply_received").length, 2);
+  assert.equal(events().filter(e => e.kind === "reply_received").length, 1, "run-a's events were cleared with its world; run-b's mail is queued");
   assert.equal(openMarketRun(db), "run-b");
   assert.ok(db.get<{ stopped_at: string | null }>("SELECT stopped_at FROM sessions WHERE run_id='run-a'")!.stopped_at, "run-a is closed");
+});
+
+test("a new market run starts from a clean state: the run before is kept as a copy, its opt-outs and bookings do not carry over", () => {
+  const { db, door, dir } = setup();
+  door.call("start_session", session("run-a"));
+  db.run("INSERT INTO opt_outs VALUES (?,?,?)", "p2_ops", "p2-optout", db.now());
+  db.run("INSERT INTO calls VALUES (?,?,?,?,?,?)", "p-d1-1000", "p1_cto", "p1", "conversation", "call:p1_cto:p-d1-1000", db.now());
+  db.run("INSERT INTO model_spend (day, run_id, agent_id, model, input_tokens, output_tokens, cost_usd, at) VALUES (?,?,?,?,?,?,?,?)", "2026-12-14", "r", "lead", "m", 10, 10, 0.5, db.now());
+  door.call("start_session", session("run-b"));
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) n FROM opt_outs")!.n, 0);
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) n FROM calls")!.n, 0);
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) n FROM model_spend")!.n, 1, "spend counts toward the daily cap across runs");
+  const copy = new Db(join(dir, "runs", "run-a.db"));
+  assert.equal(copy.get<{ n: number }>("SELECT COUNT(*) n FROM opt_outs")!.n, 1, "run-a is kept as it was");
+  copy.close();
+  door.call("start_session", session("run-b")); // Sim Hours' retry of the same start: nothing is cleared again
+  assert.match(db.get<{ text: string }>("SELECT text FROM owner_notices WHERE action_key='session:run-b:fresh'")!.text, /kept in data\/runs\/run-a.db/);
 });
