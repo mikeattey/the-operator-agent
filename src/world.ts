@@ -18,7 +18,7 @@ export interface World { mcp_url: string; operator_token: string; expires_at?: s
 /** run_id -> world door. In memory only: a token must never reach the disk. */
 export const worlds = new Map<string, World>();
 import { openMarketRun } from "./policy.js";
-import { answerText, approvalCall, fact, leadOf, noteStage, people, pageText, sameStage, seedBriefPrices, slotList, teamchatChannels, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
+import { answerText, approvalCall, fact, leadOf, noteStage, people, stepStages, pageText, sameStage, seedBriefPrices, slotList, teamchatChannels, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
 
 export interface WorldTool {
   name: string;
@@ -397,7 +397,8 @@ export class WorldSync {
         const hasKey = (name: string) => { const t = tools.find(x => x.name === name); return !!t && takesKey(t); };
         const allKeyed = calls.every(c => hasKey(c.tool));
         // keys first (by position), then drop a stage write the lead is already at: a retry keeps the same keys
-        const toSend = withKeys(calls, r.action_key, hasKey).filter(c => !sameStage(db, runId, c));
+        // and walk the CRM's stage path one step at a time (it refuses a jump)
+        const toSend = stepStages(db, runId, withKeys(calls, r.action_key, hasKey).filter(c => !sameStage(db, runId, c)));
         if (!toSend.length) { mark("local", { skipped: "the lead is already at that stage in the world" }, null); continue; }
         try {
           const results: unknown[] = [];

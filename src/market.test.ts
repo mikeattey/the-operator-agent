@@ -11,7 +11,7 @@ import { Db } from "./db.js";
 import { FrontDoor, virtualClock } from "./door.js";
 import { Executor } from "./executor.js";
 import { toolsFor } from "./llm.js";
-import { briefPrices, fact, marketPrice, marketView, pageText, seedBriefPrices, setFact, TRANSLATE, worldSlots } from "./market.js";
+import { briefPrices, fact, marketPrice, marketView, pageText, seedBriefPrices, setFact, stepStages, TRANSLATE, worldSlots } from "./market.js";
 import { ScriptedModel } from "./model.js";
 import { decide } from "./policy.js";
 import { defaultProviders } from "./providers.js";
@@ -74,8 +74,8 @@ test("actions: each becomes the world's own tool call, with its required argumen
   assert.deepEqual(calls("world_channel_send")[0], { channel_id: "p1_cto_email", format: "text", to: "owen@p1labs.example",
     payload: { subject: "Re: Pilot ready", body: "Glad to hear it.", text: "Glad to hear it.", in_reply_to: "p1-mail" }, idempotency_key: "send:p1_cto:re:p1-mail" });
   assert.deepEqual(calls("crm_record_opt_out"), [{ person_id: "p2_ops", reason: "asked to opt out (message p2-optout)", idempotency_key: "optout:p2_ops" }]);
-  assert.deepEqual(calls("crm_upsert_lead").map(a => [a.lead_id, a.stage]), [["p2", "opted_out"], ["p1", "contacted"], ["p1", "call_booked"], ["p3", "handed_to_owner"]],
-    "an opt-out also closes the lead when that person is its only contact");
+  assert.deepEqual(calls("crm_upsert_lead").map(a => [a.lead_id, a.stage]), [["p2", "opted_out"], ["p1", "contacted"], ["p1", "qualified"], ["p1", "call_booked"], ["p3", "handed_to_owner"]],
+    "an opt-out also closes the lead when that person is its only contact; a booking walks the CRM's stage path");
   assert.deepEqual(calls("calendar_book_call"), [{ lead_id: "p1", slot: "p-d1-1000", attendees: "p1_cto", idempotency_key: "call:p1_cto:p-d1-1000" }]);
   assert.equal(calls("world_channel_send")[1].idempotency_key, "call:p1_cto:p-d1-1000:3", "the invitation is the booking's third call");
   const states = db.all<{ action_key: string; state: string }>("SELECT action_key, state FROM world_sync ORDER BY action_key");
@@ -208,12 +208,13 @@ test("exactly once: one stage change is one CRM write, whoever makes it; a stage
   await sync.tick();
   action("stage:p1_cto:call_booked:run-m", "update_pipeline_stage", { person_id: "p1_cto", stage: "call_booked", reason: "booked" });
   await sync.tick();
-  assert.deepEqual(calls("crm_upsert_lead").map(a => a.stage), ["call_booked"], "written once");
+  assert.deepEqual(calls("crm_upsert_lead").map(a => a.stage), ["contacted", "qualified", "call_booked"], "call_booked written once, after the steps the CRM requires");
+  assert.deepEqual(calls("crm_upsert_lead").map(a => a.idempotency_key), ["call:p1_cto:p-d1-1000:2:via-contacted", "call:p1_cto:p-d1-1000:2:via-qualified", "call:p1_cto:p-d1-1000:2"]);
   assert.equal(db.get<{ state: string }>("SELECT state FROM world_sync WHERE action_key='stage:p1_cto:call_booked:run-m'")!.state, "local");
   // a stage the world already lists is not written either (crm_list_leads: p2 is "new")
   action("stage:p2_ops:new:run-m", "update_pipeline_stage", { person_id: "p2_ops", stage: "new", reason: "listed" });
   await sync.tick();
-  assert.equal(calls("crm_upsert_lead").length, 1);
+  assert.equal(calls("crm_upsert_lead").length, 3, "nothing more written");
   // one call per person: the same person in another slot is refused
   db.run("INSERT INTO calls VALUES (?,?,?,?,?,?)", "p-d1-1000", "p1_cto", "p1", "conversation", "call:p1_cto:p-d1-1000", db.now());
   db.run("DELETE FROM world_facts WHERE name='bookings'");
@@ -336,4 +337,13 @@ test("owner change: applied in the CRM even when the brief names no free company
   await sync.tick();
   assert.deepEqual(calls("crm_apply_owner_policy").map(a => [a.min_price_cents, a.min_free_company_size]), [[450000, 10]]);
   assert.equal(fact(db, "min_free_company_size", "run-m"), 10);
+});
+
+test("stage path: a jump walks each stage between, a step back is dropped, end states go straight", () => {
+  const { db } = setup();
+  const up = (lead: string, stage: string) => ({ tool: "crm_upsert_lead", args: { lead_id: lead, stage, reason: "r", idempotency_key: `k:${lead}:${stage}` } });
+  setFact(db, "run-m", "world_stages", { p1: "contacted", p3: "pilot_ordered" });
+  const out = stepStages(db, "run-m", [up("p1", "pilot_ordered"), up("p3", "qualified"), up("p2", "handed_to_owner"), up("p1", "call_booked")]);
+  assert.deepEqual(out.map(c => `${c.args.lead_id}:${c.args.stage}`), ["p1:qualified", "p1:call_booked", "p1:proposal_sent", "p1:pilot_ordered", "p2:handed_to_owner"]);
+  assert.equal(out[0]!.args.idempotency_key, "k:p1:pilot_ordered:via-qualified");
 });

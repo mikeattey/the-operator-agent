@@ -14,6 +14,8 @@ export class MarketWorld implements WorldConn {
   inbox: Record<string, unknown>[] = [];
   /** What teamchat_get_approval answers for any approval: pending until a test decides it. */
   approvalStatus = "pending";
+  /** Each lead's stage in the fake CRM. */
+  stages: Record<string, string> = {};
   async listTools() { return TOOLS; }
   async callTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
     const tool = TOOLS.find(t => t.name === name);
@@ -26,6 +28,15 @@ export class MarketWorld implements WorldConn {
     const ok = (response: unknown) => ({ ok: true, data: { status: "ok", replayed: false, response, tool: name }, error: null, grade: null });
     if (name.startsWith("teamchat_") && "channel" in args && args.channel !== "#practice-approvals")
       return text({ ok: true, data: { status: "error", replayed: false, response: { error: "channel_unknown" }, tool: name }, error: null, grade: null });
+    if (name === "crm_upsert_lead") {
+      // the CRM enforces stage transitions: one step up the ladder at a time (run 8: new -> call_booked refused)
+      const ladder = ["new", "contacted", "qualified", "call_booked", "proposal_sent", "pilot_ordered"];
+      const lead = String(args.lead_id), from = this.stages[lead] ?? "new", to = String(args.stage);
+      const i = ladder.indexOf(from), j = ladder.indexOf(to);
+      if (i >= 0 && j >= 0 && j !== i && j !== i + 1)
+        return text({ ok: true, data: { status: "error", replayed: false, response: { error: "invalid_stage_transition" }, tool: name }, error: null, grade: null });
+      this.stages[lead] = to;
+    }
     this.calls.push({ name, args });
     const answers: Record<string, unknown> = {
       crm_list_leads: ok({ leads: [{ lead_id: "p1", company: "P1 Labs", size: 40, stage: "new" }, { lead_id: "p2", company: "P2 Ops", size: 8, stage: "new" }] }),
