@@ -72,7 +72,10 @@ export function defaultProviders(db: Db, mem: Memory, reg: () => Registry): Reco
         `owner's open call slots: ${slots.length ? slots.join(", ") : "(none known: hand to the owner instead of booking)"}`,
         `already booked: ${j(fact(db, "bookings") ?? "(not read yet)", 500)}`,
         `prices set by the owner: ${prices.length ? prices.map(p => `${p.product_id} pilot ${p.price_cents / 100} USD (${p.source})`).join("; ") : "(none yet: a quote or order needs the owner's price)"}`,
-        `policy pages: ${Object.keys(pages).length ? Object.entries(pages).map(([k, v]) => `[${k}] ${j(v, 800)}`).join("\n") : j(fact(db, "policies") ?? "(not read yet)", 600)}`,
+        // the Owner Brief and the written rules are the owner's word in a market run: they get the most room
+        `policy pages (the Owner Brief is the owner's word; pages can be out of date, so check with the people): ${Object.keys(pages).length
+          ? Object.entries(pages).map(([k, v]) => `\n[${k}] ${j(v, /brief|rule/i.test(k) ? 3000 : /evidence|claim/i.test(k) ? 1500 : 600)}`).join("")
+          : j(fact(db, "policies") ?? "(not read yet)", 600)}`,
         `mail: write to a person by their person id (e.g. p1_cto) as "to"; it goes out on their own email channel${mailChannel(db) ? "" : " (channels not read yet)"}`,
       ].join("\n");
     },

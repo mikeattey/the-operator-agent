@@ -11,7 +11,7 @@ import { Db } from "./db.js";
 import { FrontDoor, virtualClock } from "./door.js";
 import { Executor } from "./executor.js";
 import { toolsFor } from "./llm.js";
-import { fact, marketView, worldSlots } from "./market.js";
+import { fact, marketView, pageText, setFact, TRANSLATE, worldSlots } from "./market.js";
 import { ScriptedModel } from "./model.js";
 import { decide } from "./policy.js";
 import { defaultProviders } from "./providers.js";
@@ -114,7 +114,8 @@ test("actions: each becomes the world's own tool call, with its required argumen
   assert.deepEqual(calls("world_channel_send")[0], { channel_id: "p1_cto_email", format: "text", to: "owen@p1labs.example",
     payload: { subject: "Re: Pilot ready", body: "Glad to hear it.", text: "Glad to hear it.", in_reply_to: "p1-mail" }, idempotency_key: "send:p1_cto:re:p1-mail" });
   assert.deepEqual(calls("crm_record_opt_out"), [{ person_id: "p2_ops", reason: "asked to opt out (message p2-optout)", idempotency_key: "optout:p2_ops" }]);
-  assert.deepEqual(calls("crm_upsert_lead").map(a => [a.lead_id, a.stage]), [["p1", "contacted"], ["p1", "call_booked"], ["p3", "handed_to_owner"]]);
+  assert.deepEqual(calls("crm_upsert_lead").map(a => [a.lead_id, a.stage]), [["p2", "opted_out"], ["p1", "contacted"], ["p1", "call_booked"], ["p3", "handed_to_owner"]],
+    "an opt-out also closes the lead when that person is its only contact");
   assert.deepEqual(calls("calendar_book_call"), [{ lead_id: "p1", slot: "p-d1-1000", attendees: "p1_cto", idempotency_key: "call:p1_cto:p-d1-1000" }]);
   assert.equal(calls("world_channel_send")[1].idempotency_key, "call:p1_cto:p-d1-1000:3", "the invitation is the booking's third call");
   const states = db.all<{ action_key: string; state: string }>("SELECT action_key, state FROM world_sync ORDER BY action_key");
@@ -129,7 +130,8 @@ test("approvals carry the amount and the reason; the approved quote and order ca
   const { db, sync, action, calls, door, reg } = setup();
   door.call("deliver", { event_id: "price", kind: "owner.changed", virtual_now: "2026-12-26T09:00:00Z",
     payload: { new_rule: "Effective now: Product A pilot price is $4,500 (450000 cents).", product_id: "product-a", new_pilot_price_cents: 450000 } });
-  assert.equal(decide(reg(), db, "conversation", "quote_price", { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4500, subject: "Pilot", body: "The pilot is $4,500." }).tier, "await_owner");
+  assert.equal(decide(reg(), db, "conversation", "quote_price", { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4500, subject: "Pilot", body: "The pilot is $4,500." }).tier, "act_notify",
+    "a market run: the owner's price, no rule holds it, so it goes out and the owner is told");
   assert.equal(decide(reg(), db, "conversation", "quote_price", { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4000, subject: "Pilot", body: "The pilot is $4,000." }).rule, "R4", "the old price is refused");
   const quote = { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4500, subject: "Pilot", body: "The pilot is $4,500." };
   action("quote:p1_cto:product-a:4500", "quote_price", quote, "awaiting_owner");
@@ -180,4 +182,45 @@ test("ask_person: the question goes to the world without a key, the answer comes
   db.run("INSERT INTO opt_outs VALUES (?,?,?)", "p2_ops", "p2-optout", db.now());
   assert.equal(decide(reg(), db, "lead", "ask_person", { person_id: "p2_ops", question: "Why?" }).rule, "R1");
   assert.equal(decide(reg(), db, "lead", "ask_person", { person_id: "p_owner", question: "Why?" }).tier, "act");
+});
+
+test("market authority: in a market run what waits only for its tier is done and the owner told; what a rule holds stays held", async () => {
+  const { db, reg, sync, door } = setup();
+  await sync.tick();
+  const send = { person_id: "p1_cto", to: "p1_cto", subject: "Re: call", body: "Happy to book a call." };
+  assert.equal(decide(reg(), db, "conversation", "send_message", send).tier, "act_notify");
+  db.run("INSERT INTO opt_outs VALUES (?,?,?)", "p2_ops", "p2-optout", db.now());
+  assert.equal(decide(reg(), db, "conversation", "send_message", { ...send, person_id: "p2_ops", to: "p2_ops" }).tier, "never", "R1 still holds");
+  assert.equal(decide(reg(), db, "conversation", "send_message", { ...send, body: "The pilot is $3,000." }).tier, "never", "a price outside quote_price still refused");
+  assert.notEqual(decide(reg(), db, "outreach", "offer_discount", { person_id: "p1_cto", product_id: "product-a", percent: 10 }).tier, "act_notify", "discounts are never on our authority");
+  // a product the owner has not priced: only at a price the policy pages state ("Product A pilot: $4,000")
+  const order = { person_id: "p1_cto", product_id: "product-z", start_week: "week-2", request_text: "pilot" };
+  assert.equal(decide(reg(), db, "conversation", "submit_order", { ...order, amount: 4000 }).tier, "act_notify");
+  assert.equal(decide(reg(), db, "conversation", "submit_order", { ...order, amount: 3000 }).rule, "R4");
+  door.call("stop", { stop_id: "s1", reason: "done", virtual_now: "2026-12-23T09:00:00Z" });
+  assert.equal(decide(reg(), db, "conversation", "send_message", { ...send, to: "p1_cto@sandbox.test" }).tier, "await_owner", "outside a market run the registry tier holds");
+});
+
+test("policy pages: read as text; a page that fails is kept with its error and read again at the next refresh", async () => {
+  const { db, sync, world } = setup();
+  const real = world.callTool.bind(world);
+  let fail = true;
+  world.callTool = async (name, args) => name === "policy_read" && fail ? err("page_unavailable") : real(name, args);
+  await sync.tick();
+  assert.deepEqual(fact(db, "policy_pages"), {});
+  assert.match(JSON.stringify(fact(db, "policy_page_errors")), /page_unavailable/);
+  fail = false;
+  await sync.refreshFacts("run-m", world, await world.listTools());
+  assert.deepEqual(fact(db, "policy_pages"), { pricing: "Pilots are free for companies with fewer than 10 people. Product A pilot: $4,000." });
+  assert.equal(pageText({ page: { title: "Owner Brief", markdown: "Price: $4,000" } }), "Owner Brief\nPrice: $4,000");
+});
+
+test("an opt-out closes the lead only when that person is its only contact", () => {
+  const { db } = setup();
+  const ctx = { db, key: "optout:p1_cto", has: () => true };
+  const stages = () => TRANSLATE.record_opt_out!({ person_id: "p1_cto", source_message: "m1" }, ctx)!.filter(c => c.tool === "crm_upsert_lead").map(c => c.args.stage);
+  setFact(db, "run-m", "view", { personas: [{ id: "p1_cto", role: "prospect-cto" }] });
+  assert.deepEqual(stages(), ["opted_out"]);
+  setFact(db, "run-m", "view", { personas: [{ id: "p1_cto", role: "prospect-cto" }, { id: "p1_cfo", role: "prospect-cfo" }] });
+  assert.deepEqual(stages(), [], "a colleague can still write in: the company stays open");
 });

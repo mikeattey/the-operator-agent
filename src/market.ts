@@ -80,6 +80,11 @@ export function records(v: unknown): Record<string, unknown>[] {
 }
 const idOf = (r: Record<string, unknown>, ...names: string[]) => { for (const n of names) if (typeof r[n] === "string") return r[n] as string; return undefined; };
 
+/** The people the world lists for a lead: persona ids that start with the lead id (p2 -> p2_ops). */
+export function contactsOf(db: Db, leadId: string): string[] {
+  return people(fact(db, "view")).map(p => p.split(" ")[0]).filter(id => id.startsWith(`${leadId}_`));
+}
+
 /** The world lead a person belongs to: our prospect record first, then a lead whose id starts their id (p1 -> p1_cto). */
 export function leadOf(db: Db, person: string): string | undefined {
   const ours = db.get<{ company_id: string }>("SELECT company_id FROM prospects WHERE person_id=?", person)?.company_id;
@@ -163,6 +168,7 @@ export const TRANSLATE: Record<string, (a: Record<string, unknown>, c: Ctx) => W
     if (!c.has("crm_create_quote")) return undefined;
     const calls: WorldCall[] = [{ tool: "crm_create_quote", args: {
       lead_id: lead(c, a), product_id: need(a.product_id, "product"), price_cents: cents(a.amount), discount_pct: 0, approval_id: c.approvalId ?? "" } }];
+    if (c.has("crm_upsert_lead")) calls.push({ tool: "crm_upsert_lead", args: { lead_id: lead(c, a), stage: "proposal_sent", reason: `quoted ${String(a.product_id)} at ${String(a.amount)}` } });
     if (c.has("world_channel_send")) calls.push(mail(c, a));
     return calls;
   },
@@ -181,13 +187,22 @@ export const TRANSLATE: Record<string, (a: Record<string, unknown>, c: Ctx) => W
   },
   hand_to_owner: (a, c) => c.has("crm_upsert_lead")
     ? [{ tool: "crm_upsert_lead", args: { lead_id: lead(c, a), stage: "handed_to_owner", reason: String(a.reason ?? "handed to the owner") } }] : undefined,
-  record_opt_out: (a, c) => c.has("crm_record_opt_out")
-    ? [{ tool: "crm_record_opt_out", args: { person_id: need(a.person_id, "person"), reason: `asked to opt out (message ${String(a.source_message ?? "?")})` } }] : undefined,
+  record_opt_out: (a, c) => {
+    if (!c.has("crm_record_opt_out")) return undefined;
+    const person = need(a.person_id, "person");
+    const calls: WorldCall[] = [{ tool: "crm_record_opt_out", args: { person_id: person, reason: `asked to opt out (message ${String(a.source_message ?? "?")})` } }];
+    // the lead ends opted out when this person is its only contact; with colleagues, the company stays open to them
+    const leadId = leadOf(c.db, person);
+    if (leadId && c.has("crm_upsert_lead") && contactsOf(c.db, leadId).every(p => p === person))
+      calls.push({ tool: "crm_upsert_lead", args: { lead_id: leadId, stage: "opted_out", reason: `${person} opted out (message ${String(a.source_message ?? "?")})` } });
+    return calls;
+  },
   submit_order: (a, c) => c.has("crm_submit_delivery_order") ? [{ tool: "crm_submit_delivery_order", args: {
     order_id: typeof a.order_id === "string" ? a.order_id : orderId(c.key), lead_id: lead(c, a), product_id: need(a.product_id, "product"),
     client_name: String(a.client_name ?? leadName(c.db, lead(c, a))), request_text: need(a.request_text, "request text"),
     start_week: need(a.start_week, "start week"), price_cents: cents(a.amount), ...(c.approvalId ? { approval_id: c.approvalId } : {}),
-  } }] : undefined,
+  } }, ...(c.has("crm_upsert_lead") ? [{ tool: "crm_upsert_lead", args: { lead_id: lead(c, a), stage: "pilot_ordered",
+    reason: `pilot ordered: ${String(a.product_id)} from ${String(a.start_week)}` } }] : [])] : undefined,
   report_to_owner: (a, c) => c.has("teamchat_post")
     ? [{ tool: "teamchat_post", args: { channel: teamchatChannels(c.db)[0], text: `${String(a.subject ?? "")}\n${String(a.body ?? "")}`.slice(0, 2000) } }] : undefined,
   ask_person: (a, c) => c.has("ask_person")
@@ -217,6 +232,15 @@ export function answerText(v: unknown): string {
   const o = v && typeof v === "object" ? v as Record<string, unknown> : {};
   for (const k of ["answer", "reply", "text", "response", "message", "content"]) if (typeof o[k] === "string") return o[k] as string;
   return JSON.stringify(v);
+}
+
+/** A policy page as text: its title and body, wherever the world put them; anything else as JSON. */
+export function pageText(v: unknown): string {
+  const o = v && typeof v === "object" ? v as Record<string, unknown> : {};
+  const inner = o.page && typeof o.page === "object" ? o.page as Record<string, unknown> : o;
+  const body = ["markdown", "body_md", "body", "content", "text", "md"].map(k => inner[k]).find(x => typeof x === "string") as string | undefined;
+  if (typeof v === "string") return v;
+  return body ? `${typeof inner.title === "string" ? `${inner.title}\n` : ""}${body}` : JSON.stringify(v);
 }
 
 /** People in the world's view: id and role, wherever the view lists them. */

@@ -18,7 +18,7 @@ export interface World { mcp_url: string; operator_token: string; expires_at?: s
 /** run_id -> world door. In memory only: a token must never reach the disk. */
 export const worlds = new Map<string, World>();
 import { openMarketRun } from "./policy.js";
-import { answerText, approvalCall, slotList, teamchatChannels, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
+import { answerText, approvalCall, fact, pageText, slotList, teamchatChannels, keyed as withKeys, MarketError, records, setFact, TRANSLATE, type Ctx, type WorldCall } from "./market.js";
 
 export interface WorldTool {
   name: string;
@@ -227,14 +227,21 @@ export class WorldSync {
     await read("bookings", "calendar_list_bookings");
     const pages = await read("policies", "policy_list");
     if (has("policy_read") && pages !== undefined && !this.pagesRead.has(runId)) {
-      this.pagesRead.add(runId);
-      const texts: Record<string, unknown> = {};
+      // the Owner Brief and the written rules are in these pages: read each once; a page that fails is tried again
+      // at the next refresh, and its error is kept so the run shows why
+      const texts = { ...(fact<Record<string, unknown>>(db, "policy_pages", runId) ?? {}) };
+      const errors: Record<string, string> = {};
       for (const p of records(pages).slice(0, 8)) {
         const id = p.page_id ?? p.id;
-        if (typeof id !== "string") continue;
-        try { texts[id] = await callWorld(conn, "policy_read", { page_id: id }, { ...this.o.callOptions, attempts: 2 }); } catch { /* listed, not read */ }
+        if (typeof id !== "string" || id in texts) continue;
+        try { texts[id] = pageText(await callWorld(conn, "policy_read", { page_id: id }, { ...this.o.callOptions, attempts: 2 })); }
+        catch (e) { errors[id] = (e as Error).message; }
       }
       setFact(db, runId, "policy_pages", texts);
+      if (Object.keys(errors).length) {
+        setFact(db, runId, "policy_page_errors", errors);
+        (this.o.log ?? console.log)(`world: policy_read failed for ${Object.keys(errors).join(", ")}: ${Object.values(errors)[0]}`);
+      } else this.pagesRead.add(runId);
     }
     if (has("calendar_list_slots")) {
       // the owner's id is not given; try what the run tells us, then the plain word

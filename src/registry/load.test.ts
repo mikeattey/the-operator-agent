@@ -82,14 +82,14 @@ test("an objection citing an unknown claim is refused", () => {
 });
 
 test("context sources over the agent's budget are refused", () => {
-  const problems = loadWith(r => sub(r, "registry/agents/outreach.yaml", "total_budget_tokens: 5500", "total_budget_tokens: 1000"));
+  const problems = loadWith(r => sub(r, "registry/agents/outreach.yaml", "total_budget_tokens: 7300", "total_budget_tokens: 1000"));
   assert.ok(problems.some(p => /over its budget 1000/.test(p)), problems.join("\n"));
 });
 
 test("an unknown tool and an unknown field are refused", () => {
   const problems = loadWith(r => {
     sub(r, "registry/agents/research.yaml", "{ name: search_market, tier: act }", "{ name: wire_money, tier: act }");
-    sub(r, "registry/agents/lead.yaml", "version: 3\n", "version: 3\nsecret_mode: true\n");
+    sub(r, "registry/agents/lead.yaml", "version: 4\n", "version: 4\nsecret_mode: true\n");
   });
   assert.ok(problems.some(p => /unknown tool wire_money/.test(p)), problems.join("\n"));
   assert.ok(problems.some(p => /lead.yaml/.test(p)), problems.join("\n"));
