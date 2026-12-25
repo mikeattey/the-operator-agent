@@ -166,11 +166,15 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
   }
 
   if (tool === "submit_order") {
-    // R4: an order's price is the offer's, as for a quote; a product we have no price for goes to the owner as it is
+    // R4: an order's price is the offer's, as for a quote. In a market run a product the owner has not priced yet
+    // may be ordered only at a price written in the client's policy pages (the Owner Brief).
     const product = typeof args.product_id === "string" ? reg.products.get(args.product_id) : undefined;
     const amount = Number(args.amount);
     if (product && amount !== product.offer.pilot.price.amount && amount !== product.offer.price.amount)
       tighten("never", priceRule, `order price ${amount} is not in ${product.id} (pilot ${product.offer.pilot.price.amount})`);
+    const run = openMarketRun(db);
+    if (!product && run && !pagePrices(db, run).includes(amount))
+      tighten("never", priceRule, `no owner price for ${String(args.product_id)}: order only at a price the Owner Brief states (read the policy pages, or ask the owner persona)`);
   }
 
   if (tool === "book_call") {
@@ -199,5 +203,20 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
       tighten("never", rule, `a ${pct}% discount is not approved for ${product?.id ?? "(no product)"}; hand to the owner instead`);
   }
 
+  // Market authority: in a market run the client's Owner Brief is the owner's word, and no one answers an approval
+  // request in time. An action that waits only because of its registry tier (no rule held it) is done, and the owner
+  // is told. Everything a rule holds (opt-out, prices, slots, one thread per company, held quotes, discounts) stays.
+  if (d.tier === "await_owner" && d.rule === null && MARKET_AUTHORITY.has(tool) && openMarketRun(db))
+    d = { tier: "act_notify", rule: null, reason: `market run: within the Owner Brief (${d.reason}); the owner is told` };
+
   return d;
+}
+
+/** What an agent may do without waiting during a market run, when no rule holds the action. Discounts never. */
+export const MARKET_AUTHORITY = new Set(["send_message", "quote_price", "submit_order", "book_call", "notify_customer", "update_pipeline_stage", "hand_to_owner"]);
+
+/** Every money amount written in the market run's policy pages (the Owner Brief, the written rules). */
+function pagePrices(db: Db, run: string): number[] {
+  const v = db.get<{ value: string }>("SELECT value FROM world_facts WHERE run_id=? AND name='policy_pages'", run)?.value;
+  return v ? pricesIn(v.replace(/\\n/g, " ")) : [];
 }

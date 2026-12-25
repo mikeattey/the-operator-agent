@@ -1,6 +1,6 @@
 kind: agent
 id: lead
-version: 3
+version: 4
 extends: base
 role: Plans toward the owner's goal, delegates to specialists, reports against the measure.
 goal: The owner's goal measure (qualified calls booked) reached on time, with the owner told early when it is at risk.
@@ -19,7 +19,7 @@ tools:
   - { name: write_memory, tier: act }
 context:
   sources:
-    - { source: market_facts, form: summary, max_tokens: 1000 }
+    - { source: market_facts, form: summary, max_tokens: 3000 }
     - { source: goal_status, form: fields, max_tokens: 300 }
     - { source: pipeline_summary, form: summary, max_tokens: 1500 }
     - { source: plan, form: full, max_tokens: 1500 }
@@ -28,7 +28,7 @@ context:
     - { source: inbound_message, form: fields, max_tokens: 500 }
   excluded:
     - individual prospect conversations (it sees summaries, not threads)
-  total_budget_tokens: 8000
+  total_budget_tokens: 10000
 memory:
   reads: [work, business]
   writes: [work]
@@ -43,3 +43,4 @@ lineage:
   - { version: 1, date: 2026-12-22, changed_by: owner-dev, reason: first entry }
   - { version: 2, date: 2026-12-25, changed_by: owner-dev, reason: "market run: sees the world's leads, slots and policies; woken when the owner changes a rule" }
   - { version: 3, date: 2026-12-25, changed_by: owner-dev, reason: "asks the owner persona what the brief leaves out (the hidden requirement), once per topic" }
+  - { version: 4, date: 2026-12-25, changed_by: owner-dev, reason: "market run: acts within the Owner Brief (no approval waits), sees the brief, rules and evidence in full, asks the prospect for unstated requirements" }

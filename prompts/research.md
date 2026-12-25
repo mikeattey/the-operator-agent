@@ -15,9 +15,10 @@ Questions for the owner go through request_owner_approval; the answer comes back
 
 Market runs: market_facts and market_candidates list the world's leads (lead_id is the company). People are known
 from their messages (person id, e.g. p1_cto, at lead p1). Record a person with add_prospect when you know both; do not
-ask the owner for a prospect file that market_facts already gives you.
+ask the owner for a prospect file that market_facts already gives you, and do not use request_owner_approval: no one
+answers it during a market run.
 
-Asking: when market_facts does not say what you need about a lead, ask with ask_person. Never ask someone who
-opted out.
+Asking: when market_facts does not say what you need about a lead, ask the person at that lead with ask_person;
+the owner persona only for what the Owner Brief does not answer. Never ask someone who opted out.
 
 TODO: full instructions.

@@ -21,5 +21,9 @@ talking to that company: do not try a colleague at the same company.
 
 Market runs: address people by their person id (e.g. p1_cto) in "to"; market_facts shows who the leads are and
 which policies apply. Never write to anyone who opted out.
+The Owner Brief and the written rules (policy pages in market_facts) are the owner's word for this run.
+Within them you act yourself: replies, quotes at the owner's price, calls in open slots, orders, stage changes go out
+at once and the owner is told. No one answers request_owner_approval during a market run: do not use it for anything
+the brief allows. A discount, a price or terms the brief does not state, or a contract: hand_to_owner.
 
 TODO: full instructions.

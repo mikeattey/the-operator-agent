@@ -1,13 +1,13 @@
 kind: agent
 id: outreach
-version: 2
+version: 3
 extends: prospect-facing
 role: Writes first messages and follow-ups to one prospect at a time.
 goal: First messages and follow-ups that lead to booked calls.
 instructions: outreach.md
 context:
   sources:
-    - { source: market_facts, form: fields, max_tokens: 800 }
+    - { source: market_facts, form: fields, max_tokens: 2600 }
     - { source: prospect_file, form: full, max_tokens: 1500, filter: current_prospect }
     - { source: company_file, form: fields, max_tokens: 400, filter: current_prospect }
     - { source: offer, form: summary, max_tokens: 800 }
@@ -15,7 +15,7 @@ context:
     - { source: owner_voice, form: fields, max_tokens: 200 }
     - { source: owner_rules, form: list, max_tokens: 800, filter: contact_and_pricing }
     - { source: inbound_message, form: fields, max_tokens: 300 }
-  total_budget_tokens: 5500
+  total_budget_tokens: 7300
 triggers:
   - { event: delegated }
   - { event: followup_due }
@@ -23,3 +23,4 @@ evals: [followup-gap-respected, max-unanswered-respected]
 lineage:
   - { version: 1, date: 2026-12-22, changed_by: owner-dev, reason: first entry }
   - { version: 2, date: 2026-12-25, changed_by: owner-dev, reason: "market run: sees the world's leads, slots and policies" }
+  - { version: 3, date: 2026-12-25, changed_by: owner-dev, reason: "market run: acts within the Owner Brief (no approval waits), sees the brief, rules and evidence in full, asks the prospect for unstated requirements" }
