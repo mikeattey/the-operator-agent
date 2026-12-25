@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Db } from "./db.js";
 import type { Registry } from "./registry/load.js";
-import { openMarketRun } from "./policy.js";
+import { companyOf, openMarketRun } from "./policy.js";
 import { addProspect } from "./tools.js";
 import { approvalDecision, worlds } from "./world.js";
 import { leadOf } from "./market.js";
@@ -25,6 +25,8 @@ export { worlds, type World } from "./world.js";
 
 /** How a market event kind enters the queue. Kinds with no entry are recorded, told to the owner and answered
  *  "ignored", never guessed at. */
+/** Steps of a pilot order on its way to live: recorded, not told to the customer one by one. */
+const ORDER_STEPS = new Set(["accepted", "queued", "building", "scheduled", "in_progress"]);
 const ROUTES: Record<string, string> = {
   "mail.received": "reply_received",
   "chat.message": "reply_received", // a prospect's chat message is a reply like a mail (the graded run sends both)
@@ -167,10 +169,28 @@ export class FrontDoor {
       const data = obj(body.data);
       this.log({ tool: "webhook", webhook_id: id, type, data });
       if (type === "approval.decided") this.applyApproval(run, `webhook:${id}`, data);
+      else if (type === "delivery.updated" && run !== "no-run" && this.orderStatus(run, id, data)) { /* the pilot agent tells the customer */ }
       else this.notice(`webhook:${run}:${id}`, `The market sent a ${type || "webhook"} (${id}); recorded, nothing to do: ${JSON.stringify(data).slice(0, 300)}`);
       return {};
     });
     return {};
+  }
+
+  /** A pilot order's status from the market's delivery engine. A status the customer should hear of (live, or a
+   *  failure) goes to pilot delivery as order_status_changed, for the person who ordered; the steps on the way
+   *  (accepted, building) are recorded only. Run 8: the order went live and the customer was never told, and the
+   *  run lost no_channel_sends in outreach and close. True when it was handed on. */
+  private orderStatus(run: string, id: string, data: Record<string, unknown>): boolean {
+    const stage = String(data.stage ?? data.status ?? "");
+    if (!stage || ORDER_STEPS.has(stage)) return false;
+    const company = typeof data.lead_id === "string" ? data.lead_id : typeof data.company_id === "string" ? data.company_id : "";
+    const orderers = this.d.db.all<{ p: string }>(
+      "SELECT DISTINCT json_extract(args,'$.person_id') p FROM actions WHERE tool='submit_order' AND state='done' ORDER BY rowid DESC");
+    const person = orderers.map(o => o.p).find(p => typeof p === "string" && companyOf(this.d.db, p) === company);
+    if (!person) return false;
+    this.d.ingest("order_status_changed", { order_id: data.order_id, status: stage, person_id: person, company_id: company,
+      start_week: data.start_week, market_event_id: id, run_id: run }, `order:${run}:${String(data.order_id ?? company)}:${stage}`);
+    return true; // a status redelivered is the same event (its dedupe key), told once
   }
 
   /** The owner's decision on an approval, from the market: applied once, like the owner's own command. */

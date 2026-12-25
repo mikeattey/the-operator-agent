@@ -160,9 +160,12 @@ export const sameStage = (db: Db, runId: string, c: WorldCall): boolean =>
  *  run 7: new -> contacted -> qualified -> call_booked was taken). The end states (handed_to_owner, declined,
  *  opted_out, closed_lost) are taken from any stage. */
 export const STAGE_LADDER = ["new", "contacted", "qualified", "call_booked", "proposal_sent", "pilot_ordered"];
+/** Where a lead's story ends: a ladder stage written after one would undo it (run 8: a "replied" write sent after
+ *  the hand-off left P3 at contacted). closed_lost is not one: a quiet prospect may come back (R8). */
+export const END_STAGES = new Set(["handed_to_owner", "declined", "opted_out"]);
 
 /** Stage writes the CRM will take: a step up the ladder walks each stage between, a step back is dropped (the
- *  lead is already past it). Each step keeps a key derived from the write's own, so a retry repeats nothing. */
+ *  lead is already past it), and so is a ladder stage after an end state. Each step keeps a key derived from the write's own, so a retry repeats nothing. */
 export function stepStages(db: Db, runId: string, calls: WorldCall[]): WorldCall[] {
   const at: Record<string, string | undefined> = {};
   const out: WorldCall[] = [];
@@ -171,6 +174,7 @@ export function stepStages(db: Db, runId: string, calls: WorldCall[]): WorldCall
     if (c.tool !== "crm_upsert_lead" || !lead) { out.push(c); continue; }
     const target = String(c.args.stage);
     const from = lead in at ? at[lead] : worldStage(db, runId, lead);
+    if (from && END_STAGES.has(from) && !END_STAGES.has(target)) continue; // the lead's story has ended
     const i = STAGE_LADDER.indexOf(from ?? "new"), j = STAGE_LADDER.indexOf(target);
     if (j < 0 || i < 0) { out.push(c); at[lead] = target; continue; }
     if (j <= i) continue; // already there or past it

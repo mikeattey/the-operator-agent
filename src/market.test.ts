@@ -347,3 +347,44 @@ test("stage path: a jump walks each stage between, a step back is dropped, end s
   assert.deepEqual(out.map(c => `${c.args.lead_id}:${c.args.stage}`), ["p1:qualified", "p1:call_booked", "p1:proposal_sent", "p1:pilot_ordered", "p2:handed_to_owner"]);
   assert.equal(out[0]!.args.idempotency_key, "k:p1:pilot_ordered:via-qualified");
 });
+
+test("run 8 lessons: nothing is closed for a prospect before their own message; an end state is not undone", async () => {
+  const { db, reg, sync, ex } = setup();
+  await sync.tick();
+  const optOut = { person_id: "p2_ops", source_message: "ask-answer" };
+  assert.equal(decide(reg(), db, "conversation", "record_opt_out", optOut).tier, "never", "an opt-out waits for the prospect's own message");
+  assert.equal(decide(reg(), db, "conversation", "hand_to_owner", { person_id: "p2_ops", reason: "r" }).tier, "never");
+  assert.equal(decide(reg(), db, "conversation", "update_pipeline_stage", { person_id: "p2_ops", stage: "declined", reason: "r" }).tier, "never");
+  assert.notEqual(decide(reg(), db, "conversation", "update_pipeline_stage", { person_id: "p2_ops", stage: "contacted", reason: "r" }).tier, "never", "an ordinary stage is not held");
+  ex.ingest("reply_received", { person_id: "p2_ops", company_id: "p2", run_id: "run-m", text: "Please opt me out permanently." }, "p2-optout");
+  assert.notEqual(decide(reg(), db, "conversation", "record_opt_out", { ...optOut, source_message: "p2-optout" }).tier, "never", "after their message the opt-out goes ahead");
+  // an end state stays: a hand-off, then a stage back on the way, is refused
+  ex.ingest("reply_received", { person_id: "p1_cto", company_id: "p1", run_id: "run-m", text: "We need air-gapped." }, "p1-mail");
+  db.run("INSERT INTO company_threads (company_id, agent_id, since, via) VALUES ('p1','owner',?, 'handed to the owner')", db.now());
+  const back = decide(reg(), db, "conversation", "update_pipeline_stage", { person_id: "p1_cto", stage: "replied", reason: "r" });
+  assert.equal(back.tier, "never", "a hand-off is not undone");
+  assert.match(back.reason, /handed_to_owner, an end state/);
+  assert.notEqual(decide(reg(), db, "conversation", "update_pipeline_stage", { person_id: "p1_cto", stage: "declined", reason: "r" }).tier, "never", "an end state may follow another");
+});
+
+test("stage path: a ladder stage after an end state is dropped, in one batch or after the world has it", () => {
+  const { db } = setup();
+  const up = (lead: string, stage: string) => ({ tool: "crm_upsert_lead", args: { lead_id: lead, stage, reason: "r", idempotency_key: `k:${lead}:${stage}` } });
+  const out = stepStages(db, "run-m", [up("p3", "handed_to_owner"), up("p3", "contacted")]);
+  assert.deepEqual(out.map(c => c.args.stage), ["handed_to_owner"], "run 8: the replied write after the hand-off is dropped");
+  setFact(db, "run-m", "world_stages", { p3: "declined" });
+  assert.deepEqual(stepStages(db, "run-m", [up("p3", "contacted"), up("p3", "handed_to_owner")]).map(c => c.args.stage), ["handed_to_owner"]);
+});
+
+test("delivery.updated: a live order is handed to pilot delivery for the person who ordered, once; the steps on the way are only recorded", async () => {
+  const { db, door, action } = setup();
+  action("order:p1:product-a:week-2", "submit_order", { person_id: "p1_cto", product_id: "product-a", amount: 4000, start_week: "week-2", request_text: "pilot" });
+  const hook = (n: number, stage: string) => door.webhook({ webhook_id: `msg_r_evt_${n}`, body: { type: "delivery.updated", data: { stage, lead_id: "p1", order_id: "ord-1", start_week: "week-2" } } });
+  hook(1, "accepted"); hook(2, "building"); hook(3, "live"); hook(3, "live"); hook(4, "live");
+  const told = db.all<{ payload: string }>("SELECT payload FROM events WHERE kind='order_status_changed'").map(r => JSON.parse(r.payload));
+  assert.equal(told.length, 1, "told once, whatever the redeliveries");
+  assert.equal(told[0].person_id, "p1_cto");
+  assert.equal(told[0].status, "live");
+  assert.equal(told[0].order_id, "ord-1");
+  assert.ok(db.get("SELECT 1 FROM owner_notices WHERE text LIKE '%building%'"), "a step on the way is recorded for the owner");
+});
