@@ -25,13 +25,20 @@ class FakeRelay {
   private waiting = new Map<string, (r: unknown) => void>();
   replies: { message_id: string; output?: unknown; error?: unknown }[] = [];
   auth: (string | undefined)[] = [];
+  /** Like a relay that only hands over items queued when a poll opens: an empty poll holds for its whole wait. */
+  blind = false;
   offer(item: Record<string, unknown>): Promise<unknown> {
     this.queue.push(item);
     return new Promise(res => this.waiting.set(String(item.message_id), res));
   }
   build(): McpServer {
     const s = new McpServer({ name: "fake-relay", version: "0" });
-    s.registerTool("endpoint_inbox_next", { inputSchema: { wait_s: z.number().optional() } }, async () => {
+    s.registerTool("endpoint_inbox_next", { inputSchema: { wait_s: z.number().optional() } }, async a => {
+      if (this.blind) {
+        const item = this.queue.shift();
+        if (!item) await new Promise(r => setTimeout(r, (a.wait_s ?? 1) * 1000));
+        return text({ item: item ?? null });
+      }
       const until = Date.now() + 300;
       while (Date.now() < until && !this.queue.length) await new Promise(r => setTimeout(r, 10));
       return text({ item: this.queue.shift() ?? null });
@@ -91,6 +98,33 @@ test("relay: health, a session, a duplicated delivery and a re-offered item, eac
     const stopped = await relay.offer({ message_id: "m5", kind: "call", tool: "stop", args: { stop_id: "s1", reason: "test" } });
     assert.deepEqual(stopped, { stopped: true, open_actions: 0 });
     assert.ok(relay.auth.every(h => h === "Bearer swrelay.v1.test.key"), "every request carries the relay key");
+  } finally {
+    ac.abort();
+    await running.catch(() => {});
+    stop();
+    db.close();
+  }
+});
+
+test("relay: with staggered polls, an item waits for the next poll to open, not for one in flight to return", async () => {
+  const relay = new FakeRelay();
+  relay.blind = true;
+  const { url, stop } = await relay.serve();
+  const db = new Db(join(mkdtempSync(join(tmpdir(), "relay-")), "state.db"));
+  db.clock = virtualClock(db);
+  const reg = loadRegistry(resolve(import.meta.dirname, ".."));
+  const ex = new Executor({ db, reg, model: new ScriptedModel(() => []), tracer: new Tracer(null) });
+  const door = new FrontDoor({ db, reg: () => reg, ingest: (k, p, key) => ex.ingest(k, p, key), version: "0.1.0", eventLog: null });
+  const ac = new AbortController();
+  const running = runRelay({ url, key: "k", db, door, signal: ac.signal, log: () => {}, pollers: 3, waitS: 3 });
+  try {
+    await new Promise(r => setTimeout(r, 200)); // poll 1 is now holding for its full wait
+    const t0 = Date.now();
+    const first = await relay.offer({ message_id: "s1", kind: "call", tool: "stop", args: { stop_id: "x", reason: "test" } });
+    const second = await relay.offer({ message_id: "s2", kind: "call", tool: "stop", args: { stop_id: "x", reason: "test" } });
+    assert.deepEqual(second, first);
+    // One poll would hand over the first only after ~2.8 s; staggered polls open every second.
+    assert.ok(Date.now() - t0 < 2500, `both answered in ${Date.now() - t0} ms`);
   } finally {
     ac.abort();
     await running.catch(() => {});

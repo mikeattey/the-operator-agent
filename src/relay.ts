@@ -45,38 +45,60 @@ async function call(client: Client, name: string, args: Record<string, unknown>)
 }
 
 /** Connect and serve the inbox until the signal aborts. Throws when the connection is lost, so the caller reconnects. */
-export async function runRelay(o: { url: string; key: string; db: Db; door: FrontDoor; signal: AbortSignal; log?: (s: string) => void }): Promise<void> {
+/** Connect and serve the inbox until the signal aborts. Several long-polls stay open at once (the relay allows 4), so
+ *  an item offered while one poll is in flight is picked up by another instead of waiting for it to return.
+ *  Throws when the connection is lost, so the caller reconnects. */
+export async function runRelay(o: { url: string; key: string; db: Db; door: FrontDoor; signal: AbortSignal; log?: (s: string) => void; pollers?: number; waitS?: number }): Promise<void> {
   const log = o.log ?? console.log;
   const client = new Client({ name: "operator-agent", version: "0.1.0" });
   await client.connect(new StreamableHTTPClientTransport(new URL(o.url), {
     requestInit: { headers: { Authorization: `Bearer ${o.key}` } },
   }), { timeout: 15_000 });
-  log("relay connected");
-  let failures = 0;
-  try {
-    while (!o.signal.aborted) {
+  const pollers = Math.min(4, Math.max(1, o.pollers ?? Number(process.env.RELAY_POLLERS ?? 3)));
+  const waitS = o.waitS ?? 20;
+  log(`relay connected (${pollers} polls open)`);
+  const stop = new AbortController(); // one poller losing the connection stops them all, so the caller reconnects
+  o.signal.addEventListener("abort", () => stop.abort(), { once: true });
+
+  const serve = (item: RelayItem & { sent_at?: string }) => {
+    const lag = item.sent_at ? Date.now() - Date.parse(item.sent_at) : NaN;
+    if (lag > 5000) log(`slow pickup: ${item.tool ?? item.kind} ${item.message_id} waited ${Math.round(lag / 1000)} s in the inbox`);
+    void call(client, "endpoint_inbox_ack", { message_id: item.message_id }).catch(e => log(`ack failed ${item.message_id}: ${why(e)}`));
+    const reply = replyOnce(o.db, o.door, item); // synchronous and fast: the door only queues work
+    void (async () => {
+      for (let i = 0; i < 4; i++) {
+        try {
+          const out = await call(client, "endpoint_reply", { message_id: item.message_id, ...reply });
+          log(`${item.kind ?? item.type} ${item.tool ?? ""} ${item.message_id} -> ${String(out.status ?? "sent")}`);
+          return;
+        } catch (e) { if (i === 3) log(`reply failed ${item.message_id}: ${why(e)}`); else await new Promise(r => setTimeout(r, 1000 * 2 ** i)); }
+      }
+    })();
+  };
+
+  const poll = async (n: number) => {
+    // Stagger the polls across one wait, so if the relay only hands items to a poll as it opens, one opens soon.
+    await new Promise(r => { const t = setTimeout(r, (n - 1) * waitS * 1000 / pollers); stop.signal.addEventListener("abort", () => { clearTimeout(t); r(null); }, { once: true }); });
+    let failures = 0;
+    while (!stop.signal.aborted) {
       let next: Record<string, unknown>;
-      try { next = await call(client, "endpoint_inbox_next", { wait_s: 20 }); failures = 0; }
+      try { next = await call(client, "endpoint_inbox_next", { wait_s: waitS }); failures = 0; }
       catch (e) {
-        if (++failures >= 3) throw e;
-        log(`inbox poll failed (${failures}/3): ${why(e)}`);
+        if (stop.signal.aborted) return;
+        if (++failures >= 3) { stop.abort(); throw e; }
+        log(`inbox poll ${n} failed (${failures}/3): ${why(e)}`);
         await new Promise(r => setTimeout(r, 1000 * failures));
         continue;
       }
-      const item = next.item as RelayItem | undefined;
-      if (!item?.message_id) continue;
-      void call(client, "endpoint_inbox_ack", { message_id: item.message_id }).catch(e => log(`ack failed ${item.message_id}: ${why(e)}`));
-      const reply = replyOnce(o.db, o.door, item); // synchronous and fast: the door only queues work
-      void (async () => {
-        for (let i = 0; i < 4; i++) {
-          try {
-            const out = await call(client, "endpoint_reply", { message_id: item.message_id, ...reply });
-            log(`${item.kind ?? item.type} ${item.tool ?? ""} ${item.message_id} -> ${String(out.status ?? "sent")}`);
-            return;
-          } catch (e) { if (i === 3) log(`reply failed ${item.message_id}: ${why(e)}`); else await new Promise(r => setTimeout(r, 1000 * 2 ** i)); }
-        }
-      })();
+      const item = next.item as (RelayItem & { sent_at?: string }) | undefined;
+      if (item?.message_id) serve(item);
     }
+  };
+
+  try {
+    const results = await Promise.allSettled(Array.from({ length: pollers }, (_, i) => poll(i + 1)));
+    const failed = results.find(r => r.status === "rejected");
+    if (failed && !o.signal.aborted) throw (failed as PromiseRejectedResult).reason;
   } finally {
     await client.close().catch(() => {});
   }
