@@ -127,6 +127,9 @@ export const TOOLS: Record<string, ToolImpl> = {
       c.db.run("INSERT INTO calls VALUES (?,?,?,?,?,?)", slot, person, company, c.agentId, key, c.db.now()); // the slot is the key: never booked twice
       const sent = sandboxSend(c.db, { key, person_id: person, to: str(a.to, "to"), subject: a.subject as string | undefined, body: str(a.body, "body") });
       setStage(c, person, "call_booked", `call at ${slot}`);
+      // the booking is a promise: written by code, not left to the model, so every later turn about this person sees it
+      c.memory.write({ scope: "work", subject: `person:${person}`, kind: "commitment", key: `call:${slot}`,
+        value: `call booked for ${slot}${company ? ` with ${company}` : ""}; the owner holds this slot`, source: key, written_by: c.agentId });
       return { slot, ...sent };
     },
     summary: a => `Book a call with ${a.to} at ${a.slot}`,

@@ -119,6 +119,9 @@ test("book_call (R14): only the owner's open future slots, each once; the invite
   assert.equal(db.get<{ stage: string }>("SELECT stage FROM pipeline WHERE person_id='ana'")!.stage, "call_booked");
   assert.equal(db.all("SELECT 1 FROM sandbox_mail WHERE direction='out'").length, 1);
   assert.ok(notices(db).some(n => n.startsWith("conversation did book_call")));
+  const promise = db.get<{ scope: string; key: string; value: string }>("SELECT scope, key, value FROM memory WHERE kind='commitment' AND subject='person:ana' AND status='active'")!;
+  assert.deepEqual({ ...promise }, { scope: "work", key: "call:2026-12-29T10:00:00.000Z", value: "call booked for 2026-12-29T10:00:00.000Z with acme; the owner holds this slot" },
+    "the booking is recorded as a commitment by code, not left to the model");
 });
 
 test("book_call with no open slots is refused, pointing to the owner", async () => {
