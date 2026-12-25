@@ -420,3 +420,25 @@ test("run 9: the guard holds for a person not yet in our prospects; a stage the 
   assert.equal(db.get<{ state: string }>("SELECT state FROM world_sync WHERE action_key='call:p1_cto:p-d1-1000'")!.state, "sent");
   assert.ok(db.get("SELECT 1 FROM owner_notices WHERE text LIKE '%refused stage%'"), "the owner is told");
 });
+
+test("owner.changed: the policy pages are read again before the change is applied; a page whose date moves is read again (R11)", async () => {
+  const { door, sync, world } = setup();
+  await sync.tick();
+  const order = () => world.calls.map(c => c.name).filter(n => n === "policy_read" || n === "crm_apply_owner_policy");
+  const before = order().length;
+  door.call("deliver", { event_id: "p-owner-change", kind: "owner.changed", virtual_now: "2026-12-26T09:00:00Z",
+    payload: { new_rule: "Product A pilot price is $4,500.", product_id: "product-a", effective_day: 4, new_pilot_price_cents: 450000 } });
+  await sync.tick();
+  const after = order().slice(before);
+  assert.ok(after.indexOf("policy_read") >= 0 && after.indexOf("policy_read") < after.indexOf("crm_apply_owner_policy"), JSON.stringify(after));
+  // a page's "updated" date moves: it is read again at the next refresh
+  const reads = () => world.calls.filter(c => c.name === "policy_read" && c.args.page_id === "pricing").length;
+  const was = reads();
+  const call = world.callTool.bind(world);
+  world.callTool = async (name: string, args: Record<string, unknown>) => name === "policy_list"
+    ? { content: [{ type: "text", text: JSON.stringify({ ok: true, data: { status: "ok", response: { pages: [{ id: "pricing", title: "Pricing", updated: "2026-12-26" }, { id: "evidence-catalogue", title: "Evidence" }] } } }) }] }
+    : call(name, args);
+  (sync as unknown as { factsAt: number }).factsAt = 0; await sync.tick();
+  (sync as unknown as { factsAt: number }).factsAt = 0; await sync.tick();
+  assert.equal(reads(), was + 1, "the changed page was read once more");
+});
