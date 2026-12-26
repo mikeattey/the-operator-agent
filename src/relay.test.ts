@@ -116,15 +116,48 @@ test("relay: with staggered polls, an item waits for the next poll to open, not 
   const ex = new Executor({ db, reg, model: new ScriptedModel(() => []), tracer: new Tracer(null) });
   const door = new FrontDoor({ db, reg: () => reg, ingest: (k, p, key) => ex.ingest(k, p, key), version: "0.1.0", eventLog: null });
   const ac = new AbortController();
+  db.run("INSERT INTO sessions (run_id, started_at) VALUES ('run-open', ?)", db.now()); // a run is on: all polls open
   const running = runRelay({ url, key: "k", db, door, signal: ac.signal, log: () => {}, pollers: 3, waitS: 3 });
   try {
     await new Promise(r => setTimeout(r, 200)); // poll 1 is now holding for its full wait
     const t0 = Date.now();
-    const first = await relay.offer({ message_id: "s1", kind: "call", tool: "stop", args: { stop_id: "x", reason: "test" } });
-    const second = await relay.offer({ message_id: "s2", kind: "call", tool: "stop", args: { stop_id: "x", reason: "test" } });
+    const first = await relay.offer({ message_id: "s1", kind: "call", tool: "status", args: {} }); // status: the run stays open
+    const second = await relay.offer({ message_id: "s2", kind: "call", tool: "status", args: {} });
     assert.deepEqual(second, first);
     // One poll would hand over the first only after ~2.8 s; staggered polls open every second.
     assert.ok(Date.now() - t0 < 2500, `both answered in ${Date.now() - t0} ms`);
+  } finally {
+    ac.abort();
+    await running.catch(() => {});
+    stop();
+    db.close();
+  }
+});
+
+test("relay: with no run open only one poll is open; the others wait for a run", async () => {
+  const relay = new FakeRelay();
+  relay.blind = true;
+  let polls = 0;
+  const { url, stop } = await relay.serve();
+  const db = new Db(join(mkdtempSync(join(tmpdir(), "relay-")), "state.db"));
+  db.clock = virtualClock(db);
+  const reg = loadRegistry(resolve(import.meta.dirname, ".."));
+  const ex = new Executor({ db, reg, model: new ScriptedModel(() => []), tracer: new Tracer(null) });
+  const door = new FrontDoor({ db, reg: () => reg, ingest: (k, p, key) => ex.ingest(k, p, key), version: "0.1.0", eventLog: null });
+  const ac = new AbortController();
+  const origPush = relay.auth.push.bind(relay.auth);
+  relay.auth.push = (...h: (string | undefined)[]) => { polls++; return origPush(...h); };
+  const running = runRelay({ url, key: "k", db, door, signal: ac.signal, log: () => {}, pollers: 3, waitS: 1 });
+  try {
+    await new Promise(r => setTimeout(r, 300));
+    const atStart = polls;
+    await new Promise(r => setTimeout(r, 2600)); // idle: one poll, about one request a second
+    const idle = polls - atStart;
+    assert.ok(idle <= 4, `${idle} requests in 2.6 s with no run open`);
+    db.run("INSERT INTO sessions (run_id, started_at) VALUES ('run-open', ?)", db.now());
+    const t0 = polls;
+    await new Promise(r => setTimeout(r, 2600)); // a run is on: three polls
+    assert.ok(polls - t0 >= idle + 3, `${polls - t0} requests with a run open vs ${idle} idle`);
   } finally {
     ac.abort();
     await running.catch(() => {});

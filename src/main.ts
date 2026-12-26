@@ -237,7 +237,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const key = process.env.SIMHOURS_RELAY_KEY;
     if (!key) { console.error("Set SIMHOURS_RELAY_KEY in .env: the relay key shown once when the operator endpoint is registered"); process.exit(1); }
     const ac = new AbortController();
-    for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => { console.log(`\n${sig}: stopping`); ac.abort(); });
+    for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => {
+      console.log(`\n${sig}: stopping`); ac.abort();
+      // an open relay long-poll does not end on abort: exit after a short grace, so a stop signal always stops the door
+      setTimeout(() => process.exit(0), 3000).unref();
+    });
     runDoor(o, key, process.env.SIMHOURS_RELAY_URL ?? DEFAULT_RELAY_URL, ac.signal)
       .catch(e => { console.error(e instanceof Error ? e.message : e); process.exitCode = 1; });
   } else {
