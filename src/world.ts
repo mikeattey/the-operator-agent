@@ -67,6 +67,9 @@ export const BINDINGS: Record<string, RegExp[]> = {
 /** Our tools whose done actions are written to the world: those with a generic binding or a market translation. */
 /** Whether the outbox loop is running: the door waits for an event's world writes only then. (Run 11: "ticked in
  *  the last 5 s" read a long tick, the opening questions, as a dead loop, and the door answered without waiting.) */
+/** Questions (ask_person) sent per sync tick, after every waiting write. */
+const ASKS_PER_TICK = 2;
+
 export const syncAlive = { running: 0 };
 export const WORLD_TOOLS = [...new Set([...Object.keys(BINDINGS).filter(t => t !== "approval"), ...Object.keys(TRANSLATE)])];
 
@@ -445,10 +448,13 @@ export class WorldSync {
     const rows = db.all<{ action_key: string; agent_id: string; tool: string; args: string; attempts: number | null }>(
       `SELECT a.action_key, a.agent_id, a.tool, a.args, s.attempts FROM actions a LEFT JOIN world_sync s USING (action_key)
        WHERE a.state='done' AND a.tool IN (${marks}) AND a.created_at >= ? AND (s.state IS NULL OR (s.state='retry' AND s.next_at <= ?))
-       ORDER BY a.updated_at`, ...WORLD_TOOLS, started, Date.now());
-    let n = 0;
+       ORDER BY (a.tool='ask_person'), a.updated_at`, ...WORLD_TOOLS, started, Date.now());
+    // writes go first and questions last, a few per tick: each question waits for the persona's answer, and in graded
+    // run 2 about fourteen opening questions held a booking back for two minutes
+    let n = 0, asks = 0;
     for (const r of rows) {
       if (db.isKilled()) break;
+      if (r.tool === "ask_person" && asks++ >= ASKS_PER_TICK) break;
       const tool = bind(r.tool, tools);
       const attempts = (r.attempts ?? 0) + 1;
       const mark = (state: string, result: unknown, error: string | null, nextAt = 0) =>

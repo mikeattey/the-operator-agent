@@ -121,7 +121,7 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
     // once per person a run: a second question puts off what their message needs to a later event, after we have
     // answered it (run 10: P3 was asked again instead of handed off; the owner was asked four times)
     if (market && person && askedBefore(db, market, person))
-      tighten("never", null, `${person} was already asked in this run: act on their message and what they told you (work memory has their answer)`);
+      tighten("never", null, `${person} was already asked in this run: act on their message and what they told you (market_facts lists their answer once it is in)`);
   }
   if (market && tool === "send_message" && typeof args.in_reply_to === "string" && args.in_reply_to.startsWith("askp:"))
     // an answer to our own question is not mail to reply to (run 10: P3 got a second decline for it)
