@@ -338,12 +338,17 @@ export function people(view: unknown): string[] {
     if (Array.isArray(x)) { x.forEach(walk); return; }
     if (!x || typeof x !== "object") return;
     const o = x as Record<string, unknown>;
+    if (o.kind === "component" || o.kind === "service") return;
     const id = [o.persona_id, o.person_id].find(v => typeof v === "string") as string | undefined
       ?? (typeof o.id === "string" && (o.role || o.title || o.name || o.display_name) ? o.id as string : undefined);
     if (id && !out.has(id)) out.set(id, [o.display_name ?? o.name, o.role ?? o.title].filter(v => typeof v === "string").join(", "));
     Object.values(o).forEach(walk);
   };
-  walk(view);
+  // the world's view lists its personas apart from its components (crm, calendar, brand_growth...), which are not
+  // people: asked anyway, each answers persona_unknown (practice run 01a2b2ae: 7 of 10 opening questions were lost so)
+  const personas = view && typeof view === "object" && Array.isArray((view as { personas?: unknown }).personas)
+    ? (view as { personas: unknown[] }).personas : undefined;
+  walk(personas ?? view);
   return [...out].map(([id, what]) => what ? `${id} (${what})` : id);
 }
 
