@@ -114,7 +114,14 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
     const opted = person ? db.get<{ source_message: string }>("SELECT source_message FROM opt_outs WHERE person_id=?", person) : undefined;
     if (opted) tighten("never", ruleParams(reg, "opt_out")?.id ?? "R1", `${person} opted out (message ${opted.source_message})`);
     if (!openMarketRun(db)) tighten("never", null, "no market run is open: ask the owner with request_owner_approval");
+    // once per person a run: a second question puts off what their message needs to a later event, after we have
+    // answered it (run 10: P3 was asked again instead of handed off; the owner was asked four times)
+    if (market && person && askedBefore(db, market, person))
+      tighten("never", null, `${person} was already asked in this run: act on their message and what they told you (work memory has their answer)`);
   }
+  if (market && tool === "send_message" && typeof args.in_reply_to === "string" && args.in_reply_to.startsWith("askp:"))
+    // an answer to our own question is not mail to reply to (run 10: P3 got a second decline for it)
+    tighten("never", null, `${args.in_reply_to} is ${person ?? "their"} answer to our question, not a message they sent: reply to their own message, once`);
   if (CONTACTS_PERSON.has(tool)) {
     if (!person) return { tier: "never", rule: null, reason: `${tool} needs a person_id` };
     // R1: never contact a person who opted out (the executor holds this, no entry can remove it)
@@ -275,6 +282,12 @@ export function endedAt(db: Db, person: string): string | null {
   const company = companyOf(db, person);
   if (company && threadOwner(db, company)?.agent_id === "owner") return "handed_to_owner";
   return null;
+}
+
+/** Whether this run already asked the person something (ask_person done or under way). */
+export function askedBefore(db: Db, run: string, person: string): boolean {
+  const started = db.get<{ started_at: string }>("SELECT started_at FROM sessions WHERE run_id=?", run)?.started_at ?? "";
+  return !!db.get("SELECT 1 FROM actions WHERE tool='ask_person' AND state IN ('done','executing') AND json_extract(args,'$.person_id')=? AND created_at >= ?", person, started);
 }
 
 export function hasWritten(db: Db, run: string, person: string): boolean {
