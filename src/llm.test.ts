@@ -174,3 +174,17 @@ test("a tool with its own reason argument keeps it: update_pipeline_stage record
   assert.equal(r.actions[0].reason, "asked to book a call");
   assert.equal(r.actions[0].args.reason, "asked to book a call");
 });
+
+test("NVIDIA's API: its own key is used first (the OpenRouter key stays), and no OpenRouter-only field is sent", async () => {
+  const c = llmConfig({ LLM_API_KEY: "or-key", NVIDIA_API_KEY: "nv-key", LLM_BASE_URL: "https://integrate.api.nvidia.com/v1", LLM_MODEL: "nvidia/nemotron-3.5-super-vl-120b-a12b" });
+  assert.equal(c.apiKey, "nv-key");
+  assert.equal(llmConfig({ LLM_API_KEY: "or-key", NVIDIA_API_KEY: "nv-key" }).apiKey, "or-key", "OpenRouter still uses its own key");
+  const p = provider(ok({ content: "ok" }, { prompt_tokens: 10, completion_tokens: 2 }, "nvidia/nemotron-3.5-super-vl-120b-a12b"));
+  const r = await new LlmModel(c, () => reg, p).propose(conversation, ctx);
+  assert.equal(p.calls[0].body.usage, undefined);
+  assert.deepEqual(p.calls[0].body.chat_template_kwargs, { enable_thinking: false }, "Nemotron thinks for minutes otherwise");
+  assert.equal(llmConfig({ LLM_API_KEY: "k" }).thinking, true, "OpenRouter's models are left as they are");
+  assert.equal(llmConfig({ NVIDIA_API_KEY: "k", LLM_BASE_URL: "https://integrate.api.nvidia.com/v1", LLM_THINKING: "on" }).thinking, true);
+  assert.equal(p.calls[0].body.temperature, 0);
+  assert.equal(r.usage.cost_usd, 0);
+});
