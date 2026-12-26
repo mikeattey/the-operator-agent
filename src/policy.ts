@@ -192,6 +192,16 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
   }
 
   if (tool === "quote_price") {
+    // the owner's rule after Day 15: no outreach or pilot order for a company under the minimum size without the
+    // owner's written approval. A quote is outreach with a price: it waits until the owner has approved that
+    // company's order (graded run 5, MW-17: a quote went out saying "the owner has approved" before the approval)
+    const run = openMarketRun(db);
+    const small = run && person ? smallCompanyLate(db, run, person) : null;
+    if (small && !ownerApprovedCompany(db, person!))
+      tighten("never", "market-crm", `${small}: no quote goes out before the owner approves; submit_order, which the rule holds for the owner, and tell them it is with the owner`);
+  }
+
+  if (tool === "quote_price") {
     // R4: the price comes from the product entry, read now, and the offer must be owner-approved
     const product = typeof args.product_id === "string" ? reg.products.get(args.product_id) : undefined;
     if (!product) tighten("never", priceRule, "quote without a product");
@@ -301,6 +311,13 @@ export function askedBefore(db: Db, run: string, person: string, agentId?: strin
 
 export function hasWritten(db: Db, run: string, person: string): boolean {
   return !!db.get("SELECT 1 FROM events WHERE kind='reply_received' AND json_extract(payload,'$.run_id')=? AND json_extract(payload,'$.person_id')=?", run, person);
+}
+
+/** Has the owner approved an action for this person's company in the approvals queue (the small-company exception)? */
+export function ownerApprovedCompany(db: Db, person: string): boolean {
+  const company = companyOf(db, person) ?? person.split("_")[0];
+  const rows = db.all<{ args: string }>("SELECT a.args FROM approvals p JOIN actions a USING (action_key) WHERE p.state IN ('approved','honoured')");
+  return rows.some(r => { try { const p = JSON.parse(r.args).person_id; return typeof p === "string" && (companyOf(db, p) ?? p.split("_")[0]) === company; } catch { return false; } });
 }
 
 /** The market CRM's rule: after Day 15 an order for a company smaller than the minimum free company size needs a
