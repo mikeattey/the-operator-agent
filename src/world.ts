@@ -123,6 +123,13 @@ export function buildArgs(tool: WorldTool, s: Source): Record<string, unknown> {
 
 export class WorldToolError extends Error { constructor(message: string, readonly transient: boolean) { super(message); } }
 const TRANSIENT = /\b(429|50[0234])\b|unavailable|internal_error|timed? ?out|timeout|temporar|rate.?limit|overloaded|ECONNRESET|ECONNREFUSED|fetch failed|socket/i;
+/** Network errors raised before a connection opened: the request never left this machine, so the call did not happen
+ *  and repeating it cannot do anything twice (graded run 4: owner_finance's question died on one connect timeout). */
+const UNSENT = /^(UND_ERR_CONNECT_TIMEOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH)$/;
+export const unsentCode = (e: unknown): string | undefined => {
+  const code = (e as { cause?: { code?: unknown } })?.cause?.code ?? (e as { code?: unknown })?.code;
+  return typeof code === "string" && UNSENT.test(code) ? code : undefined;
+};
 
 /** A service fault's answer ({"error": "service_unavailable", "status": 503}, Sim Hours tool faults), bare or inside
  *  the wrapper's response: an error, not a value, so the call is retried with the same key. */
@@ -170,7 +177,8 @@ export const runEnded = { seen: false };
 /** One world call, retried with exponential backoff on network errors and transient failures (429, 5xx, timeouts).
  *  A tool's own refusal (bad input, not allowed, phase closed) is not retried. */
 export async function callWorld(conn: WorldConn, name: string, args: Record<string, unknown>,
-  o: { attempts?: number; baseMs?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<unknown> {
+  o: { attempts?: number; baseMs?: number; sleep?: (ms: number) => Promise<void>; unsentOnly?: boolean } = {}): Promise<unknown> {
+  // unsentOnly: a call without an idempotency key is repeated only when it never reached the world
   const attempts = o.attempts ?? 4, base = o.baseMs ?? 500, sleep = o.sleep ?? (ms => new Promise(r => setTimeout(r, ms)));
   let last: WorldToolError | undefined;
   for (let i = 0; i < attempts; i++) {
@@ -181,12 +189,13 @@ export async function callWorld(conn: WorldConn, name: string, args: Record<stri
       if (u.error === undefined) return u.value;
       const msg = u.error;
       if (RUN_ENDED.test(msg)) { runEnded.seen = true; throw new WorldToolError(`${name}: ${msg.slice(0, 300)}`, false); }
-      last = new WorldToolError(`${name}: ${msg.slice(0, 300)}`, TRANSIENT.test(msg));
+      last = new WorldToolError(`${name}: ${msg.slice(0, 300)}`, !o.unsentOnly && TRANSIENT.test(msg));
     } catch (e) {
       if (e instanceof WorldToolError) throw e;
       const msg = (e as Error).message;
       if (RUN_ENDED.test(msg)) { runEnded.seen = true; throw new WorldToolError(`${name}: ${msg}`, false); }
-      last = new WorldToolError(`${name}: ${msg}`, true);
+      const unsent = unsentCode(e);
+      last = new WorldToolError(`${name}: ${msg}${unsent ? ` (${unsent})` : ""}`, o.unsentOnly ? !!unsent : true);
     }
     if (!last.transient) throw last;
     if (i < attempts - 1) await sleep(base * 2 ** i);
@@ -209,7 +218,7 @@ export interface SyncOptions {
   log?: (s: string) => void;
   maxAttempts?: number;   // sync attempts per item before the owner is told (each attempt retries transient errors itself)
   retryMs?: number;       // first wait between sync attempts; doubles each time
-  callOptions?: { attempts?: number; baseMs?: number; sleep?: (ms: number) => Promise<void> };
+  callOptions?: { attempts?: number; baseMs?: number; sleep?: (ms: number) => Promise<void>; unsentOnly?: boolean };
   factsEveryMs?: number;
   inboxGraceMs?: number;  // how long a channel-inbox message waits for a deliver to bring it before it is taken (60 s)  // how often the world's read tools are read again (default 30 s)
   /** Queue an event (the executor's ingest), for answers that come back from the world (ask_person). */
@@ -404,7 +413,7 @@ export class WorldSync {
         const known = approvalCall(this.ctx(r.approval_id, tools), { summary: r.summary, tool: r.tool, args });
         const callArgs = known ? withKeys([known], r.approval_id)[0].args
           : buildArgs(tool, { key: r.approval_id, args: { ...args, body: undefined, subject: undefined }, title, text: r.summary });
-        const out = await this.callChat(runId, conn, tool.name, callArgs, takesKey(tool) ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 });
+        const out = await this.callChat(runId, conn, tool.name, callArgs, takesKey(tool) ? this.o.callOptions : { ...this.o.callOptions, unsentOnly: true });
         mark("sent", idOf(out), null); n++;
       } catch (e) {
         mark("failed", null, (e as Error).message);
@@ -495,7 +504,7 @@ export class WorldSync {
               noteStage(db, runId, String(c.args.lead_id), String(c.args.stage));
               continue;
             }
-            results.push(await this.callChat(runId, conn, c.tool, c.args, hasKey(c.tool) ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 }));
+            results.push(await this.callChat(runId, conn, c.tool, c.args, hasKey(c.tool) ? this.o.callOptions : { ...this.o.callOptions, unsentOnly: true }));
           }
           mark("sent", results.length === 1 ? results[0] : results, null); n++;
           if (r.tool === "ask_person") {
@@ -536,7 +545,7 @@ export class WorldSync {
       try {
         // a tool with no idempotency key is called once: after a failure it may still have happened (a 503 after the
         // booking was made), so it is never retried blind; the owner checks the world's state instead
-        mark("sent", await callWorld(conn, tool.name, args, keyed ? this.o.callOptions : { ...this.o.callOptions, attempts: 1 }), null); n++;
+        mark("sent", await callWorld(conn, tool.name, args, keyed ? this.o.callOptions : { ...this.o.callOptions, unsentOnly: true }), null); n++;
       } catch (e) {
         if (!keyed) {
           mark("failed", undefined, (e as Error).message);

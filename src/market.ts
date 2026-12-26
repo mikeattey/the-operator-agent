@@ -302,8 +302,10 @@ export const TRANSLATE: Record<string, (a: Record<string, unknown>, c: Ctx) => W
 export function approvalCall(c: Ctx, p: { summary: string; tool: string; args: Record<string, unknown> }): WorldCall | undefined {
   if (!c.has("teamchat_request_approval")) return undefined;
   const a = p.args;
-  const subject = typeof a.order_id === "string" ? a.order_id
-    : typeof a.person_id === "string" ? `${leadOf(c.db, a.person_id) ?? a.person_id}:${p.tool}` : p.tool;
+  // the subject is the prospect's lead_id exactly as the CRM shows it: an order id, a company name or a suffix is
+  // rejected even when the request is valid (Sim Hours staff, #all-week-3, 26 Dec)
+  const subject = typeof a.person_id === "string" ? leadOf(c.db, a.person_id) ?? a.person_id.split("_")[0]!
+    : typeof a.company_id === "string" ? a.company_id : typeof a.order_id === "string" ? a.order_id : p.tool;
   return { tool: "teamchat_request_approval", args: {
     channel: teamchatChannels(c.db)[0], subject: subject.slice(0, 200), amount: Number.isFinite(Number(a.amount)) ? cents(a.amount) : 0,
     reason: p.summary.slice(0, 2000) } };
