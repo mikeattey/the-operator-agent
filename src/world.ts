@@ -65,8 +65,9 @@ export const BINDINGS: Record<string, RegExp[]> = {
   approval: [/^approvals?[_.-]?request/i, /request[_.-]?approval/i, /approval.*(create|ask)/i],
 };
 /** Our tools whose done actions are written to the world: those with a generic binding or a market translation. */
-/** When the outbox loop last ran: the door waits for an event's world writes only while the loop is alive. */
-export const syncAlive = { at: 0 };
+/** Whether the outbox loop is running: the door waits for an event's world writes only then. (Run 11: "ticked in
+ *  the last 5 s" read a long tick, the opening questions, as a dead loop, and the door answered without waiting.) */
+export const syncAlive = { running: 0 };
 export const WORLD_TOOLS = [...new Set([...Object.keys(BINDINGS).filter(t => t !== "approval"), ...Object.keys(TRANSLATE)])];
 
 export function bind(ours: string, tools: WorldTool[]): WorldTool | undefined {
@@ -239,7 +240,6 @@ export class WorldSync {
 
   /** Push what is waiting, once. Returns how many items were written to the world. */
   async tick(): Promise<number> {
-    syncAlive.at = Date.now();
     const { db } = this.o;
     const runId = openMarketRun(db);
     if (!runId || db.isKilled()) return 0;
@@ -316,11 +316,14 @@ export class WorldSync {
   }
 
   async run(signal: AbortSignal, everyMs = 500): Promise<void> {
-    while (!signal.aborted) {
-      try { await this.tick(); }
-      catch (e) { (this.o.log ?? console.log)(`world sync: ${(e as Error).message}`); this.conn = undefined; }
-      await new Promise(r => setTimeout(r, everyMs));
-    }
+    syncAlive.running++;
+    try {
+      while (!signal.aborted) {
+        try { await this.tick(); }
+        catch (e) { (this.o.log ?? console.log)(`world sync: ${(e as Error).message}`); this.conn = undefined; }
+        await new Promise(r => setTimeout(r, everyMs));
+      }
+    } finally { syncAlive.running--; }
     await this.conn?.conn.close().catch(() => {});
   }
 

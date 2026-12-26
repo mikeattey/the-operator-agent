@@ -234,7 +234,7 @@ export class FrontDoor {
   private worldPending(ack: string): number {
     const { db } = this.d;
     const run = openMarketRun(db);
-    if (!run || !worlds.has(run) || db.isKilled() || Date.now() - syncAlive.at > 5000) return 0;
+    if (!run || !worlds.has(run) || db.isKilled() || syncAlive.running < 1) return 0;
     const runs = db.all<{ run_id: string }>("SELECT run_id FROM runs WHERE event_id=?", ack).map(r => r.run_id);
     if (!runs.length) return 0;
     return db.get<{ n: number }>(

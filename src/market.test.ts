@@ -452,12 +452,14 @@ test("deliver answers only once the event's world writes are made: the world is 
   const model = new ScriptedModel(agent => agent.id === "conversation"
     ? [{ tool: "book_call", reason: "ready", args: { person_id: "p1_cto", to: "p1_cto", slot: "p-d1-1000", subject: "Call", body: "Booked for day 1, 10:00." } }] : []);
   const ex = new Executor({ db, reg, model, tracer: new Tracer(null), worldWaitMs: 0 });
-  const door = new FrontDoor({ db, reg, ingest: (k, p, key) => ex.ingest(k, p, key), version: "0.1.0", eventLog: null, answerWithinMs: 8000 });
+  const door = new FrontDoor({ db, reg, ingest: (k, p, key) => ex.ingest(k, p, key), version: "0.1.0", eventLog: null, answerWithinMs: 20000 });
   const world = new MarketWorld();
   const call = world.callTool.bind(world);
+  let slow = false;
   // the real world takes its time: a write lands well after the agents are done
   world.callTool = async (name: string, args: Record<string, unknown>) => {
-    if (name === "calendar_book_call" || name === "world_channel_send") await new Promise(r => setTimeout(r, 700));
+    if (slow && (name === "calendar_book_call" || name === "world_channel_send")) await new Promise(r => setTimeout(r, 700));
+    if (slow && name === "crm_list_leads") await new Promise(r => setTimeout(r, 6000)); // a long tick (run 11: the opening questions)
     return call(name, args);
   };
   const sync = new WorldSync({ db, connect: async () => world, toolsFile: null, log: () => {}, retryMs: 0, callOptions: { baseMs: 0, sleep: async () => {} },
@@ -467,8 +469,10 @@ test("deliver answers only once the event's world writes are made: the world is 
   addProspect(db, "p1_cto", "p1", "market");
   db.run("UPDATE events SET state='done'");
   const stop = new AbortController();
-  const loop = sync.run(stop.signal, 50);
   await sync.tick(); // the world is read: slots and channels
+  slow = true;
+  (sync as unknown as { factsAt: number }).factsAt = 0; // the loop's first tick reads the world again: a long one
+  const loop = sync.run(stop.signal, 50);
   const answer = door.callAsync("deliver", { event_id: "p1-mail", kind: "mail.received", virtual_now: "2026-12-23T09:00:00Z",
     payload: { body: "Ready to book a call", lead_id: "p1", from_person: "p1_cto" } });
   setTimeout(() => void ex.runAll(), 30);
