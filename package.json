@@ -8,12 +8,17 @@
     "owner": "node --import tsx src/main.ts owner",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test 'src/**/*.test.ts'",
+    "test:langgraph": "OPERATOR_ENGINE=langgraph node --import tsx --test 'src/**/*.test.ts'",
+    "parity": "node --import tsx src/parity.ts",
     "registry:check": "node --import tsx src/registry/cli.ts check",
     "registry:schemas": "node --import tsx src/registry/cli.ts schemas",
-    "check": "npm run -s typecheck && npm test && npm run -s registry:check",
+    "check": "npm run -s typecheck && npm test && npm run -s test:langgraph && npm run -s registry:check",
     "door": "node --import tsx src/main.ts door"
   },
   "dependencies": {
+    "@langchain/core": "^1.5.7",
+    "@langchain/langgraph": "^1.8.2",
+    "@langchain/langgraph-checkpoint": "^1.2.3",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
