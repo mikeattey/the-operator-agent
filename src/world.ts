@@ -498,18 +498,23 @@ export class WorldSync {
             this.o.ingest?.("person_answered", { agent: r.agent_id, person_id: a.person_id, question: a.question, text: answerText(results[0]), asked_in: r.action_key }, `answer:${r.action_key}`);
           }
         } catch (e) {
+          const outage = e instanceof WorldToolError && e.transient && !db.isKilled();
+          // a booking the calendar cannot take right now: tell the person once, truthfully, and keep trying (graded run 1,
+          // MW-18: the calendar answered 503 throughout, the person heard nothing)
+          if (outage && r.tool === "book_call" && attempts === 1) await this.holdNote(conn, tools, r.action_key, ours);
           if (!allKeyed) {
             mark("failed", undefined, (e as Error).message);
             db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", `world:${r.action_key}`,
               `${r.tool} (${r.action_key}) failed in the market world (${(e as Error).message}); it takes no idempotency key, so it was not retried.`, db.now());
             continue;
           }
-          const max = this.o.maxAttempts ?? 5;
+          // a booking waits out an outage longer (about six minutes), so it can land once the calendar is back
+          const max = outage && r.tool === "book_call" ? Math.max(this.o.maxAttempts ?? 5, 10) : this.o.maxAttempts ?? 5;
           if (attempts >= max) {
             mark("failed", undefined, (e as Error).message);
             db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", `world:${r.action_key}`,
               `${r.tool} (${r.action_key}) could not be written to the market world after ${attempts} attempts: ${(e as Error).message}.`, db.now());
-          } else mark("retry", undefined, (e as Error).message, Date.now() + (this.o.retryMs ?? 2000) * 2 ** (attempts - 1));
+          } else mark("retry", undefined, (e as Error).message, Date.now() + Math.min(60_000, (this.o.retryMs ?? 2000) * 2 ** (attempts - 1)));
         }
         continue;
       }
@@ -554,6 +559,21 @@ export class WorldSync {
       catch (e) { last = e; if (!/channel/i.test((e as Error).message)) throw e; }
     }
     throw last;
+  }
+
+  /** One truthful note while a booking cannot be made: the call is not booked yet, and it will be confirmed. Keyed by
+   *  the booking, so it goes once however often the booking is retried. A failure here is left alone: the booking
+   *  itself still retries, and its own confirmation goes when it lands. */
+  private async holdNote(conn: WorldConn, tools: WorldTool[], actionKey: string, ours: Record<string, unknown>): Promise<void> {
+    try {
+      const calls = TRANSLATE.send_message?.({ person_id: ours.person_id, subject: typeof ours.subject === "string" ? ours.subject : "Your call",
+        body: "Thank you for your note. Our calendar service is not responding right now, so your call is not booked yet. " +
+          "I will confirm the time as soon as it is back." }, this.ctx(`hold:${actionKey}`, tools));
+      const c = calls?.[0];
+      if (!c) return;
+      await callWorld(conn, c.tool, { ...c.args, idempotency_key: `hold:${actionKey}` }, { ...this.o.callOptions, attempts: 2 });
+      this.tellOnce(`hold:${actionKey}`, `The world's calendar could not take the booking ${actionKey} yet; the person was told it is not booked and will be confirmed. The booking keeps retrying.`);
+    } catch { /* the booking retries regardless */ }
   }
 
   private ctx(key: string, tools: WorldTool[], actionKey?: string): Ctx {
