@@ -8,7 +8,7 @@
 // world calls with exactly the arguments the world asks for. A world without these names falls back to the generic
 // binding in world.ts. Every call carries an idempotency key derived from the action key, so a retry is the same call.
 import type { Db } from "./db.js";
-import { openMarketRun } from "./policy.js";
+import { evidenceIds, openMarketRun } from "./policy.js";
 import type { Registry } from "./registry/load.js";
 import type { Product } from "./registry/schemas.js";
 import { orderId } from "./tools.js";
@@ -218,8 +218,13 @@ function mail(c: Ctx, a: Record<string, unknown>): WorldCall {
   const channel = mailChannel(c.db, person);
   if (!channel) throw new MarketError("no mail channel known in the world (world_channel_list)");
   const body = String(a.body ?? "");
+  // The evidence files the message's claims rest on go with it (R2; run 12: claim_ids were dropped, so every send
+  // went out with evidence_refs [] and its claims looked unbacked). Only ids the evidence catalogue lists.
+  const run = openMarketRun(c.db);
+  const catalogue = run ? evidenceIds(c.db, run) : [];
+  const refs = [...new Set((Array.isArray(a.claim_ids) ? a.claim_ids.map(String) : []).filter(x => catalogue.includes(x)))];
   return { tool: "world_channel_send", args: {
-    channel_id: channel.id, format: "text", to: channel.handle ?? person,
+    channel_id: channel.id, format: "text", to: channel.handle ?? person, ...(refs.length ? { evidence_refs: refs } : {}),
     payload: { subject: a.subject ?? null, body, text: body, ...(typeof a.in_reply_to === "string" ? { in_reply_to: a.in_reply_to } : {}) },
   } };
 }
