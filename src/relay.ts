@@ -7,6 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Db } from "./db.js";
 import { DoorError, type FrontDoor } from "./door.js";
+import { openMarketRun } from "./policy.js";
 
 export const DEFAULT_RELAY_URL = "https://simhours.10academy.org/api/mcp/relay";
 
@@ -104,6 +105,9 @@ export async function runRelay(o: { url: string; key: string; db: Db; door: Fron
     await new Promise(r => { const t = setTimeout(r, (n - 1) * waitS * 1000 / pollers); stop.signal.addEventListener("abort", () => { clearTimeout(t); r(null); }, { once: true }); });
     let failures = 0;
     while (!stop.signal.aborted) {
+      // With no run open, one poll is enough to take the next run's start (staff note 26 Dec: idle polls looked like
+      // calls to an ended run); the others open only while a run is on, for quick pickup.
+      if (n > 1 && !openMarketRun(o.db)) { await new Promise(r => setTimeout(r, 1000)); continue; }
       let next: Record<string, unknown>;
       try { next = await call(client, "endpoint_inbox_next", { wait_s: waitS }); failures = 0; }
       catch (e) {

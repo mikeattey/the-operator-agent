@@ -13,7 +13,7 @@ import { decide } from "./policy.js";
 import { loadRegistry } from "./registry/load.js";
 import { addProspect } from "./tools.js";
 import { Tracer } from "./trace.js";
-import { BindingError, bind, buildArgs, callWorld, WorldSync, type ToolResult, type WorldConn, type WorldTool } from "./world.js";
+import { BindingError, bind, buildArgs, callWorld, RUN_ENDED, WorldSync, type ToolResult, type WorldConn, type WorldTool } from "./world.js";
 
 const REPO = resolve(import.meta.dirname, "..");
 const TOOLS: WorldTool[] = [
@@ -211,4 +211,25 @@ test("after stop the world is called no more: the connection is closed and the r
   await sync.tick();
   assert.equal(world.calls.length, before, "no call after the stop");
   assert.equal(closed, 1, "the world connection is closed once");
+});
+
+test("a world answer that the run has ended ends the run here: no more calls, connection closed, no reconnect", async () => {
+  let closed = 0, connects = 0;
+  const world = new FakeWorld();
+  world.close = async () => { closed++; };
+  const { db, sync, open, action } = setup(world);
+  (sync as unknown as { o: { connect: () => Promise<FakeWorld> } }).o.connect = async () => { connects++; return world; };
+  open();
+  world.fail.mail_send = ["run_ended: the run has ended"];
+  action("send:maya:first", "send_message", SEND);
+  await sync.tick();
+  assert.ok(db.get<{ s: string | null }>("SELECT stopped_at s FROM sessions WHERE run_id='run-1'")!.s, "the run is stopped here too");
+  const before = world.calls.length;
+  await sync.tick();
+  await sync.tick();
+  assert.equal(world.calls.length, before, "no call after the world said the run ended");
+  assert.equal(closed, 1, "the connection is closed once");
+  assert.equal(connects, 1, "and not opened again");
+  assert.ok(RUN_ENDED.test("The run is over") && RUN_ENDED.test("run already closed") && !RUN_ENDED.test("unauthorised_policy")
+    && !RUN_ENDED.test("phase closed") && !RUN_ENDED.test("the rerun is pending"));
 });

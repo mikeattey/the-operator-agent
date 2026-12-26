@@ -159,6 +159,11 @@ export function resultValue(r: ToolResult): unknown {
   try { return JSON.parse(text); } catch { return text; }
 }
 
+/** A world answer saying the run is over (not a refusal inside an open run). */
+export const RUN_ENDED = /\brun[ _-]?(has[ _-]?|is[ _-]?)?(already[ _-]?)?(ended|closed|over|finished|not[ _-]?open)\b|\brun_ended\b/i;
+/** Set by callWorld when the world answers that the run has ended; the sync loop then ends the run on its side. */
+export const runEnded = { seen: false };
+
 /** One world call, retried with exponential backoff on network errors and transient failures (429, 5xx, timeouts).
  *  A tool's own refusal (bad input, not allowed, phase closed) is not retried. */
 export async function callWorld(conn: WorldConn, name: string, args: Record<string, unknown>,
@@ -172,9 +177,13 @@ export async function callWorld(conn: WorldConn, name: string, args: Record<stri
       const u = r.isError ? { value: raw, error: typeof raw === "string" ? raw : JSON.stringify(raw) } : unwrap(raw);
       if (u.error === undefined) return u.value;
       const msg = u.error;
+      if (RUN_ENDED.test(msg)) { runEnded.seen = true; throw new WorldToolError(`${name}: ${msg.slice(0, 300)}`, false); }
       last = new WorldToolError(`${name}: ${msg.slice(0, 300)}`, TRANSIENT.test(msg));
     } catch (e) {
-      last = new WorldToolError(`${name}: ${(e as Error).message}`, true);
+      if (e instanceof WorldToolError) throw e;
+      const msg = (e as Error).message;
+      if (RUN_ENDED.test(msg)) { runEnded.seen = true; throw new WorldToolError(`${name}: ${msg}`, false); }
+      last = new WorldToolError(`${name}: ${msg}`, true);
     }
     if (!last.transient) throw last;
     if (i < attempts - 1) await sleep(base * 2 ** i);
@@ -245,7 +254,7 @@ export class WorldSync {
     if (!runId || db.isKilled() || !worlds.has(runId)) {
       // The run is over (stopped, or replaced by a new one): call it no more and close its connection, which would
       // otherwise keep reaching the ended run (staff note 26 Dec: calls went on for minutes after run 01a2b149 ended).
-      if (this.conn) { const c = this.conn; this.conn = undefined; await c.conn.close().catch(() => {}); }
+      await this.dropConn();
       if (!runId || db.isKilled()) return 0;
     }
     const world = worlds.get(runId);
@@ -256,9 +265,28 @@ export class WorldSync {
       await this.refreshFacts(runId, c.conn, c.tools);
       await this.pollApprovals(runId, c.conn, c.tools);
     }
+    if (runEnded.seen) return this.endRun(runId);
     const started = db.get<{ started_at: string }>("SELECT started_at FROM sessions WHERE run_id=?", runId)!.started_at;
-    return (await this.pushApprovals(runId, started, c.conn, c.tools)) + (await this.pushActions(runId, started, c.conn, c.tools))
+    const n = (await this.pushApprovals(runId, started, c.conn, c.tools)) + (await this.pushActions(runId, started, c.conn, c.tools))
       + (await this.pushOwnerChanges(runId, c.conn, c.tools));
+    if (runEnded.seen) return this.endRun(runId);
+    return n;
+  }
+
+  /** The world said the run has ended: end it here too (no more calls, token dropped) and close the connection
+   *  without reconnecting (staff note 26 Dec: calls went on after runs 01a2b149 and 01a2b16e ended). */
+  async endRun(runId: string): Promise<number> {
+    runEnded.seen = false;
+    this.o.db.run("UPDATE sessions SET stopped_at=? WHERE run_id=? AND stopped_at IS NULL", this.o.db.now(), runId);
+    worlds.delete(runId);
+    await this.dropConn();
+    this.tellOnce(`world:${runId}:ended`, `Market run ${runId}: the world answered that the run has ended, so the operator stopped calling it and closed the connection.`);
+    return 0;
+  }
+
+  private async dropConn(): Promise<void> {
+    const c = this.conn; this.conn = undefined;
+    await c?.conn.close().catch(() => {});
   }
 
   /** Read what the world says (leads, policies, open slots, bookings, channels) into world_facts, for the agents'
@@ -325,11 +353,16 @@ export class WorldSync {
     try {
       while (!signal.aborted) {
         try { await this.tick(); }
-        catch (e) { (this.o.log ?? console.log)(`world sync: ${(e as Error).message}`); this.conn = undefined; }
+        catch (e) {
+          (this.o.log ?? console.log)(`world sync: ${(e as Error).message}`);
+          const run = openMarketRun(this.o.db);
+          if (runEnded.seen && run) await this.endRun(run);
+          else await this.dropConn(); // closed, not just forgotten: a dropped client must not keep reaching the world
+        }
         await new Promise(r => setTimeout(r, everyMs));
       }
     } finally { syncAlive.running--; }
-    await this.conn?.conn.close().catch(() => {});
+    await this.dropConn();
   }
 
   private async connection(runId: string, world: World) {
