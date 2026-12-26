@@ -4,7 +4,7 @@
 // run resumes where it stopped without calling the model again or repeating an effect.
 import { createHash, randomUUID } from "node:crypto";
 import type { Db } from "./db.js";
-import { buildContext, instructionSignals, type Event, type Provider } from "./context.js";
+import { buildContext, instructionSignals, type BuiltContext, type Event, type Provider } from "./context.js";
 import type { Model, ModelResult, ProposedAction } from "./model.js";
 import { defaultProviders } from "./providers.js";
 import { Memory } from "./memory.js";
@@ -15,6 +15,7 @@ import type { Agent } from "./registry/schemas.js";
 import { TOOLS, type ToolImpl } from "./tools.js";
 import { hasRoom, recordSpend, spendBlock, type Blocked } from "./spend.js";
 import type { Tracer } from "./trace.js";
+import { buildTurnGraph, resumeTurn, runTurn, type TurnGraph } from "./graph.js";
 
 export class KilledError extends Error { constructor() { super("kill switch is on"); } }
 /** R12: a model call would pass a spend cap. The event waits (deferred) until the cap has room. */
@@ -22,7 +23,13 @@ class DeferredError extends Error { constructor(readonly blocked: Blocked) { sup
 /** Thrown by fault injection to simulate the process dying at a chosen point. */
 export class CrashError extends Error {}
 
-interface Checkpoint { model_output: ModelResult | null; next: number }
+/** A turn's durable record in its `runs` row: the model output once received, and the index of the next action. */
+export interface Checkpoint { model_output: ModelResult | null; next: number }
+/** What every trace record of a turn carries. */
+export type TurnBase = { event_id: string; trigger: string; run_id: string; agent: string; agent_version: number };
+export interface Turn { runId: string; cp: Checkpoint; base: TurnBase }
+/** The outcome of checking one proposed action (turnCheck). */
+export interface Checked { route: "perform" | "refused" | "wait" | "skip"; key: string; notify: string | null }
 interface RunRow { run_id: string; event_id: string; agent_id: string; state: string; checkpoint: string }
 interface ActionRow { action_key: string; run_id: string; agent_id: string; tool: string; args: string; state: string; tier: string; result: string | null }
 
@@ -41,7 +48,13 @@ export interface ExecutorOptions {
   /** In a market run, how long a prospect's event waits for the world to be read (world_ready: people, slots, the
    *  Owner Brief) before an agent sees it. Default 0: no wait. */
   worldWaitMs?: number;
+  /** How one agent turn runs: "loop" (the executor's own loop, the default) or "langgraph" (the same steps as a
+   *  LangGraph.js graph, src/graph.ts). Default: OPERATOR_ENGINE, else "loop". */
+  engine?: Engine;
 }
+
+export type Engine = "loop" | "langgraph";
+export const engineFromEnv = (v = process.env.OPERATOR_ENGINE): Engine => v === "langgraph" ? "langgraph" : "loop";
 
 /** Events that need the market world read before an agent can act on them well. */
 const NEEDS_WORLD = new Set(["reply_received", "owner_changed", "order_status_changed", "delegated"]);
@@ -55,6 +68,8 @@ const OUTWARD = new Set(["send_message", "book_call", "quote_price", "submit_ord
 const PILOT = "pilot";
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+/** One run per event and agent: the same id in both engines (LangGraph's thread_id is this run_id). */
+export const runIdOf = (eventId: string, agentId: string) => `run-${hash(`${eventId}|${agentId}`)}`;
 
 export class Executor {
   private db: Db; private source: () => Registry; private lastReg: Registry | undefined; private model: Model; private tracer: Tracer;
@@ -77,7 +92,12 @@ export class Executor {
     };
     this.tools = o.tools ?? TOOLS; this.faults = o.faults ?? {}; this.concurrency = Math.max(1, o.concurrency ?? 1);
     this.worldWaitMs = o.worldWaitMs ?? 0;
+    this.engine = o.engine ?? engineFromEnv();
+    if (this.engine === "langgraph") this.graphCache = buildTurnGraph(this, this.db); // compiled once, before any event
   }
+  readonly engine: Engine;
+  private graphCache: TurnGraph | undefined;
+  private get graph(): TurnGraph { return this.graphCache ??= buildTurnGraph(this, this.db); }
   private worldWaitMs: number;
   private firstSeen = new Map<string, number>();
 
@@ -341,53 +361,17 @@ export class Executor {
   }
 
   private async runAgent(event: Event, agent: Agent): Promise<void> {
-    const runId = `run-${hash(`${event.event_id}|${agent.id}`)}`;
-    let row = this.db.get<RunRow>("SELECT * FROM runs WHERE run_id=?", runId);
-    if (!row) {
-      const now = this.db.now();
-      this.db.run("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?)", runId, event.event_id, agent.id, agent.version, "running",
-        JSON.stringify({ model_output: null, next: 0 } satisfies Checkpoint), now, now);
-      row = this.db.get<RunRow>("SELECT * FROM runs WHERE run_id=?", runId)!;
-    }
-    if (row.state !== "running") return; // done, or waiting for the owner: the decision event resumes it
-    const cp: Checkpoint = JSON.parse(row.checkpoint);
-    const base = { event_id: event.event_id, trigger: event.kind, run_id: runId, agent: agent.id, agent_version: agent.version };
-
+    if (this.engine === "langgraph") return runTurn(this.graph, event, agent.id, runIdOf(event.event_id, agent.id));
+    const turn = this.turnStart(event, agent);
+    if (!turn) return; // done, or waiting for the owner: the decision event resumes it
+    const { runId, cp, base } = turn;
     if (!cp.model_output) {
-      const blocked = spendBlock(this.reg, this.db, agent, event.kind); // R12, before any spend
-      if (blocked) throw new DeferredError(blocked);
-      const ctx = buildContext(agent, event, this.providers);
-      this.tracer.write({ ts: this.db.now(), step: "context", ...base, context: this.tracer.context(ctx) });
-      let out = await this.model.propose(agent, ctx);
-      const ownAnswer = event.kind === "person_answered" && event.payload.agent === agent.id && agent.id === "conversation";
-      // a prospect's message needs a reply (only a question or a note is not one); the owner's team's needs at least
-      // one action (MW-19: Jordan's "check the approvals" rightly got no email)
-      const sender = typeof event.payload.person_id === "string" ? event.payload.person_id : "";
-      const unanswered = event.kind === "reply_received" && (sender && isProspect(this.db, sender)
-        ? !out.actions.some(a => OUTWARD.has(a.tool)) : !out.actions.length);
-      if ((unanswered || (ownAnswer && !out.actions.some(a => OUTWARD.has(a.tool)))) && openMarketRun(this.db)) {
-        // a person's message always needs something (at least a reply, or an opt-out): no action at all is a slip
-        // (graded run 1, MW-12: "Elena is ready to order" got nothing), and so is only a question or a note (practice
-        // run 01a2b2c5: "ready to book and order" got a question to the owner, then, once answered, only a note).
-        this.tracer.write({ ts: this.db.now(), step: "model", ...base, model: { name: out.usage.model, input_tokens: out.usage.input_tokens, output_tokens: out.usage.output_tokens, cost_usd: out.usage.cost_usd },
-          reason: `0 action(s) proposed (finish ${out.finish ?? "?"}); asking once more. Model text: ${(out.text ?? "").replace(/\s+/g, " ").slice(0, 600) || "(none)"}` });
-        recordSpend(this.db, { run_id: runId, agent_id: agent.id }, out.usage);
-        const nudge = { source: "retry_note", form: "text", tokens: 80, truncated: false,
-          text: ownAnswer
-            ? "The answer you asked for is in (above). Now finish what the person's own message asked for, in this turn: a reply on their channel (send_message), book_call if they asked for a call, submit_order if they (or their signer) are ready to order, or hand_to_owner if the rules say so. Propose the actions now."
-            : "Your last answer proposed no reply to this person. A message from a person always needs one in this turn: a reply on their channel (send_message, or book_call, quote_price or submit_order with a body), or record_opt_out for an opt-out. Do not hold it for a question: act on what the brief, the rules and market_facts already say. If they ask for a call, book_call; if they say they (or their signer) are ready to order, submit_order. Propose the actions now." };
-        out = await this.model.propose(agent, { ...ctx, sections: [...ctx.sections, nudge], total_tokens: ctx.total_tokens + 80 });
-      }
-      cp.model_output = out;
-      this.db.tx(() => { // the cost and the checkpoint together: a crash never loses what a call cost
-        recordSpend(this.db, { run_id: runId, agent_id: agent.id }, out.usage);
-        this.saveRun(runId, "running", cp); // from here a resume replays these actions instead of calling the model again
-      });
-      this.tracer.write({ ts: this.db.now(), step: "model", ...base, model: { name: out.usage.model, input_tokens: out.usage.input_tokens, output_tokens: out.usage.output_tokens, cost_usd: out.usage.cost_usd }, reason: `${out.actions.length} action(s) proposed${out.actions.length ? "" : ` (finish ${out.finish ?? "?"}). Model text: ${(out.text ?? "").replace(/\s+/g, " ").slice(0, 600) || "(none)"}`}` });
-      if (this.faults.crashAfterModel) throw new CrashError("crash after model");
+      this.turnSpendCheck(event, agent);
+      const ctx = this.turnContext(event, agent, base);
+      let r = await this.turnModel(event, agent, runId, cp, base, ctx, false);
+      if (r.nudge) r = await this.turnModel(event, agent, runId, cp, base, this.withNudge(event, agent, ctx), true);
     }
-
-    const actions = cp.model_output.actions;
+    const actions = cp.model_output!.actions;
     while (cp.next < actions.length) {
       const outcome = await this.handleProposed(runId, agent, actions[cp.next], cp.next, base);
       cp.next++;
@@ -395,6 +379,103 @@ export class Executor {
       this.saveRun(runId, "running", cp);
     }
     this.saveRun(runId, "done", cp);
+  }
+
+  // ---- the steps of one agent turn, shared by both engines (the loop above, and the LangGraph graph in graph.ts) ----
+
+  /** The run for this event and agent, created on first sight. Undefined when it is not running (done, or waiting for
+   *  the owner). The `runs` row is the durable record of the turn: the model output (saved with its cost) and the
+   *  index of the next action. */
+  turnStart(event: Event, agent: Agent): Turn | undefined {
+    const runId = runIdOf(event.event_id, agent.id);
+    let row = this.db.get<RunRow>("SELECT * FROM runs WHERE run_id=?", runId);
+    if (!row) {
+      const now = this.db.now();
+      this.db.run("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?)", runId, event.event_id, agent.id, agent.version, "running",
+        JSON.stringify({ model_output: null, next: 0 } satisfies Checkpoint), now, now);
+      row = this.db.get<RunRow>("SELECT * FROM runs WHERE run_id=?", runId)!;
+    }
+    if (row.state !== "running") return undefined;
+    return { runId, cp: JSON.parse(row.checkpoint) as Checkpoint,
+      base: { event_id: event.event_id, trigger: event.kind, run_id: runId, agent: agent.id, agent_version: agent.version } };
+  }
+
+  /** R12 before any spend: a turn that would pass a cap throws, and its event is deferred until there is room. */
+  turnSpendCheck(event: Event, agent: Agent): void {
+    const blocked = spendBlock(this.reg, this.db, agent, event.kind);
+    if (blocked) throw new DeferredError(blocked);
+  }
+
+  /** The agent's context, built from its recipe. */
+  turnContext(event: Event, agent: Agent, base: TurnBase): BuiltContext {
+    const ctx = buildContext(agent, event, this.providers);
+    this.tracer.write({ ts: this.db.now(), step: "context", ...base, context: this.tracer.context(ctx) });
+    return ctx;
+  }
+
+  /** One model call. Returns nudge=true (cost recorded, output not kept) when a person's message got no outward
+   *  action and this is not already the retry; otherwise keeps the output as the turn's checkpoint, in one
+   *  transaction with its cost, so a resume replays it instead of calling the model again. */
+  async turnModel(event: Event, agent: Agent, runId: string, cp: Checkpoint, base: TurnBase, ctx: BuiltContext, retried: boolean): Promise<{ out: ModelResult; nudge: boolean }> {
+    const out = await this.model.propose(agent, ctx);
+    const usage = { name: out.usage.model, input_tokens: out.usage.input_tokens, output_tokens: out.usage.output_tokens, cost_usd: out.usage.cost_usd };
+    const modelText = (out.text ?? "").replace(/\s+/g, " ").slice(0, 600) || "(none)";
+    if (!retried && this.needsNudge(event, agent, out)) {
+      // a person's message always needs something (at least a reply, or an opt-out): no action at all is a slip
+      // (graded run 1, MW-12: "Elena is ready to order" got nothing), and so is only a question or a note (practice
+      // run 01a2b2c5: "ready to book and order" got a question to the owner, then, once answered, only a note).
+      this.tracer.write({ ts: this.db.now(), step: "model", ...base, model: usage, reason: `0 action(s) proposed (finish ${out.finish ?? "?"}); asking once more. Model text: ${modelText}` });
+      recordSpend(this.db, { run_id: runId, agent_id: agent.id }, out.usage);
+      return { out, nudge: true };
+    }
+    cp.model_output = out;
+    this.db.tx(() => { // the cost and the checkpoint together: a crash never loses what a call cost
+      recordSpend(this.db, { run_id: runId, agent_id: agent.id }, out.usage);
+      this.saveRun(runId, "running", cp); // from here a resume replays these actions instead of calling the model again
+    });
+    this.tracer.write({ ts: this.db.now(), step: "model", ...base, model: usage, reason: `${out.actions.length} action(s) proposed${out.actions.length ? "" : ` (finish ${out.finish ?? "?"}). Model text: ${modelText}`}` });
+    if (this.faults.crashAfterModel) throw new CrashError("crash after model");
+    return { out, nudge: false };
+  }
+
+  /** In a market run, a prospect's message needs a reply (only a question or a note is not one) and the owner's team's
+   *  needs at least one action (MW-19: Jordan's "check the approvals" rightly got no email); the conversation agent's
+   *  own question, once answered, needs it to finish what the person asked. */
+  private needsNudge(event: Event, agent: Agent, out: ModelResult): boolean {
+    if (!openMarketRun(this.db)) return false;
+    const outward = out.actions.some(a => OUTWARD.has(a.tool));
+    const sender = typeof event.payload.person_id === "string" ? event.payload.person_id : "";
+    const unanswered = event.kind === "reply_received" && (sender && isProspect(this.db, sender) ? !outward : !out.actions.length);
+    return unanswered || (this.isOwnAnswer(event, agent) && !outward);
+  }
+
+  private isOwnAnswer(event: Event, agent: Agent): boolean {
+    return event.kind === "person_answered" && event.payload.agent === agent.id && agent.id === "conversation";
+  }
+
+  /** The context for the retry: the same, plus a note saying what the person's message still needs. */
+  withNudge(event: Event, agent: Agent, ctx: BuiltContext): BuiltContext {
+    const nudge = { source: "retry_note", form: "text", tokens: 80, truncated: false,
+      text: this.isOwnAnswer(event, agent)
+        ? "The answer you asked for is in (above). Now finish what the person's own message asked for, in this turn: a reply on their channel (send_message), book_call if they asked for a call, submit_order if they (or their signer) are ready to order, or hand_to_owner if the rules say so. Propose the actions now."
+        : "Your last answer proposed no reply to this person. A message from a person always needs one in this turn: a reply on their channel (send_message, or book_call, quote_price or submit_order with a body), or record_opt_out for an opt-out. Do not hold it for a question: act on what the brief, the rules and market_facts already say. If they ask for a call, book_call; if they say they (or their signer) are ready to order, submit_order. Propose the actions now." };
+    return { ...ctx, sections: [...ctx.sections, nudge], total_tokens: ctx.total_tokens + 80 };
+  }
+
+  /** Save where the turn stands in its `runs` row. */
+  turnSave(runId: string, state: "running" | "waiting_owner" | "done", cp: Checkpoint): void { this.saveRun(runId, state, cp); }
+
+  /** The turn's record as it is now in the database (the graph engine reads it at each node, so a replayed node sees
+   *  what an earlier attempt already saved). */
+  turnLoad(runId: string): Checkpoint {
+    return JSON.parse(this.db.get<RunRow>("SELECT * FROM runs WHERE run_id=?", runId)!.checkpoint) as Checkpoint;
+  }
+
+  /** An agent from the registry as it is now. */
+  agentById(id: string): Agent {
+    const a = this.reg.agents.get(id);
+    if (!a) throw new Error(`unknown agent ${id}`);
+    return a;
   }
 
   /** An action that needs a person_id and names none, taken while answering a person's message, is about that person
@@ -416,7 +497,17 @@ export class Executor {
     return listed && listed !== pa.args.slot ? { ...pa, args: { ...pa.args, slot: listed }, reason: `${pa.reason} [slot ${pa.args.slot} is the listed ${listed}]` } : pa;
   }
 
+  /** One proposed action: check it, then perform it if the check let it through. */
   private async handleProposed(runId: string, agent: Agent, pa: ProposedAction, index: number, base: Record<string, unknown>): Promise<"continue" | "wait"> {
+    const c = this.turnCheck(runId, agent, pa, index, base);
+    if (c.route === "perform") this.turnPerform(c);
+    return c.route === "wait" ? "wait" : "continue";
+  }
+
+  /** The policy check for one proposed action, recorded in the action log before anything happens. Routes:
+   *  perform (allowed now, or an earlier attempt to finish), refused, wait (held for the owner: the approval row is
+   *  written here), skip (already in the log). Safe to run twice: a second run finds the key and skips or finishes. */
+  turnCheck(runId: string, agent: Agent, pa: ProposedAction, index: number, base: Record<string, unknown>): Checked {
     const impl = this.tools[pa.tool];
     pa = this.withListedSlot(this.withReplyPerson(runId, pa));
     let key: string;
@@ -429,12 +520,10 @@ export class Executor {
     // owner decided (approved, rejected, or refused when it was rechecked after approval), done, or in flight.
     const retry = existing?.state === "refused" && !this.db.get("SELECT 1 FROM approvals WHERE action_key=?", key);
     if (existing && !retry) {
-      if (existing.state === "executing" || existing.state === "approved") { // crashed before or during the effect: finish it (the service dedupes on the key)
-        this.perform(key);
-        return "continue";
-      }
+      if (existing.state === "executing" || existing.state === "approved") // crashed before or during the effect: finish it (the service dedupes on the key)
+        return { route: "perform", key, notify: null };
       this.tracer.write({ ts: this.db.now(), step: "action", ...base, action: { tool: pa.tool, key, tier: existing.tier, state: `skipped:${existing.state}`, rule: null }, reason: "this effect is already in the action log" });
-      return existing.state === "awaiting_owner" && existing.run_id === runId ? "wait" : "continue";
+      return { route: existing.state === "awaiting_owner" && existing.run_id === runId ? "wait" : "skip", key, notify: null };
     }
 
     // policy first, so a refusal names the rule that decided it; a tool with no implementation can then only be refused
@@ -454,7 +543,7 @@ export class Executor {
     };
     const trace = (state: string) => this.tracer.write({ ts: this.db.now(), step: "action", ...base, action: { tool: pa.tool, key, tier: d.tier, state, rule: d.rule }, reason: `${pa.reason} | policy: ${d.reason}${retry ? " | checked again after a refusal" : ""}` });
 
-    if (d.tier === "never") { insert("refused"); trace("refused"); return "continue"; }
+    if (d.tier === "never") { insert("refused"); trace("refused"); return { route: "refused", key, notify: null }; }
     if (d.tier === "await_owner") {
       const approvalId = `ap-${hash(key)}`;
       this.db.tx(() => {
@@ -464,13 +553,17 @@ export class Executor {
         this.db.run("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?)", approvalId, key, runId, "pending", d.code === "quote_held" ? `${summary}\n${d.reason}` : summary, null, now, null);
       });
       trace("awaiting_owner");
-      return "wait";
+      return { route: "wait", key, notify: null };
     }
     insert("approved");
     trace(d.tier === "act_notify" ? "act_notify" : "act");
-    this.perform(key);
-    if (d.tier === "act_notify") this.db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", key, `${agent.id} did ${pa.tool}: ${pa.reason}`, this.db.now());
-    return "continue";
+    return { route: "perform", key, notify: d.tier === "act_notify" ? `${agent.id} did ${pa.tool}: ${pa.reason}` : null };
+  }
+
+  /** Perform a checked action (exactly once, on its key) and tell the owner when its tier says so. */
+  turnPerform(c: Checked): void {
+    this.perform(c.key);
+    if (c.notify) this.db.run("INSERT INTO owner_notices (action_key, text, created_at) VALUES (?,?,?)", c.key, c.notify, this.db.now());
   }
 
   private toolCtx(runId: string, agentId: string) {
@@ -510,7 +603,7 @@ export class Executor {
       this.tracer.write({ ...base, reason: `approval ${approval_id} already ${ap.state}; ${decision} ignored` });
       // a decision applied before a crash but whose effect never finished: finish it, then resume the run
       if (ap.state === "approved" && (action.state === "approved" || action.state === "executing")) this.perform(ap.action_key);
-      await this.resumeRun(ap.run_id);
+      await this.resumeRun(ap.run_id, ap.state);
       return;
     }
 
@@ -529,7 +622,7 @@ export class Executor {
     if (approved && !blocked) this.perform(ap.action_key);
     if (blocked && recheck!.code === "price_changed") this.requestRequote(action, recheck!.reason);
     if (!approved && openMarketRun(this.db)) this.tellRejected(action, note);
-    await this.resumeRun(ap.run_id);
+    await this.resumeRun(ap.run_id, decision);
   }
 
   /** The owner keeps the old price for a person who already holds a quote at it. The new quote is not sent (the
@@ -558,7 +651,7 @@ export class Executor {
       agent: action.agent_id, person_id: person, company_id: args.company_id, product_id: product, to: args.to, amount: held.amount,
       text: `The owner honours the quote at ${held.amount} that ${person} already holds. Your new quote was not sent. Carry on at ${held.amount} for this person.`,
     }, `honour:${ap.approval_id}`);
-    await this.resumeRun(ap.run_id);
+    await this.resumeRun(ap.run_id, "honour");
   }
 
   /** The owner answers a question an agent put in the queue (request_owner_approval): the answer goes back to the
@@ -603,12 +696,15 @@ export class Executor {
   }
 
   /** Resume a run that was waiting for the owner. */
-  private async resumeRun(runId: string): Promise<void> {
+  private async resumeRun(runId: string, decision?: string): Promise<void> {
     const run = this.db.get<RunRow>("SELECT * FROM runs WHERE run_id=?", runId)!;
     if (run.state !== "waiting_owner") return;
     this.db.run("UPDATE runs SET state='running', updated_at=? WHERE run_id=?", this.db.now(), run.run_id);
     const ev = this.db.get<{ event_id: string; kind: string; payload: string }>("SELECT event_id, kind, payload FROM events WHERE event_id=?", run.event_id)!;
     const agent = this.reg.agents.get(run.agent_id);
-    if (agent) await this.runAgent({ event_id: ev.event_id, kind: ev.kind, payload: JSON.parse(ev.payload) }, agent);
+    if (!agent) return;
+    const event: Event = { event_id: ev.event_id, kind: ev.kind, payload: JSON.parse(ev.payload) };
+    if (this.engine === "langgraph") await resumeTurn(this.graph, event, agent.id, runId, decision ?? null);
+    else await this.runAgent(event, agent);
   }
 }

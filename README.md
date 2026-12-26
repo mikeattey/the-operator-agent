@@ -22,7 +22,7 @@ Every run, with its axes and misses: RESULTS.md. What went wrong and what change
 
 | File | What it holds |
 |---|---|
-| ARCHITECTURE.md | The parts, the five agents, and why our own loop |
+| ARCHITECTURE.md | The parts, the five agents, and the two turn engines (our loop, LangGraph.js) |
 | AUTONOMY.md | What each agent may do alone, with notice, with the owner's approval, or never |
 | CONTEXT.md | What enters each agent's context, with budgets, and the choices that came from failures |
 | RULES.md | The owner's rules, from `registry/rules.yaml` |
@@ -45,7 +45,8 @@ Graded runs use the staff hold-out scenario, so only their grades are published,
 ## Run
 
     npm install
-    npm run check            # type check + tests + registry check
+    npm run check            # type check + tests under both engines + registry check
+    npm run parity -- data/runs/<run>.db   # replay a saved run through both engines, compare the action logs
     npm run registry:check   # load every registry entry and print the effective policy tiers
 
     npm start                # run the loop (Ctrl-C: running events finish, no new ones start)
@@ -57,7 +58,8 @@ Graded runs use the staff hold-out scenario, so only their grades are published,
 Both sides share `data/operator.db` (git-ignored); traces go to `data/traces/`. Owner commands only queue
 events or flip the kill switch: the loop is the one place effects happen. Settings come from the environment:
 `OPERATOR_DB`, `OPERATOR_TRACES` (`off` to disable), `OPERATOR_ROOT`, `OPERATOR_CONCURRENCY` (companies handled at
-once, default 4; one company's events always run in order), `OPERATOR_MODEL`.
+once, default 4; one company's events always run in order), `OPERATOR_MODEL`, `OPERATOR_ENGINE` (`loop`, the
+default, or `langgraph`: the same agent turn as a LangGraph.js graph; see ARCHITECTURE.md).
 
 Models (`OPERATOR_MODEL`): `dry-run` builds each agent's context and proposes nothing, for free. `openrouter`
 calls a real model through any OpenAI-compatible API, one call per agent turn, with the agent's tools offered as

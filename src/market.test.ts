@@ -563,6 +563,20 @@ test("graded run 1: a person's message that gets no action is asked once more, a
   void door;
 });
 
+test("LangGraph engine: the nudge node runs once: two empty answers to a person's message make two model calls, not more", async () => {
+  const { db, reg, door } = setup();
+  db.run("UPDATE events SET state='done'");
+  setFact(db, "run-m", "view", { personas: [{ id: "p1_cto", role: "prospect-cto" }] });
+  let asks = 0;
+  const model = new ScriptedModel(agent => { if (agent.id === "conversation") asks++; return []; });
+  const ex = new Executor({ db, reg, model, tracer: new Tracer(null), worldWaitMs: 0, engine: "langgraph" });
+  ex.ingest("reply_received", { person_id: "p1_cto", company_id: "p1", text: "Elena is ready to submit our order." }, "mw-12");
+  await ex.runAll();
+  assert.equal(asks, 2, "asked once more, and only once");
+  assert.equal(db.get<{ state: string }>("SELECT state FROM runs WHERE agent_id='conversation'")?.state, "done");
+  void door;
+});
+
 test("graded run 1, MW-18: while the calendar is down the person is told once, the booking retries, and lands when it is back", async () => {
   const { sync, action, calls, world, db } = setup();
   await sync.tick(); // facts first: the mail channel and slots

@@ -71,12 +71,21 @@ CREATE TABLE IF NOT EXISTS market_prices (      -- a market product's price, set
   product_id TEXT PRIMARY KEY, price_cents INTEGER NOT NULL, source TEXT NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS owner_changes (      -- owner.changed events, to be applied in the market world's CRM
   event_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, error TEXT, at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS graph_checkpoints (  -- LangGraph engine: where a turn's graph stands (thread = our run_id). Never a
+  thread_id TEXT NOT NULL, checkpoint_ns TEXT NOT NULL DEFAULT '',  -- record of effects: the action log is that
+  checkpoint_id TEXT NOT NULL, parent_id TEXT, checkpoint TEXT NOT NULL, metadata TEXT NOT NULL, created_at TEXT NOT NULL,
+  PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id));
+CREATE TABLE IF NOT EXISTS graph_writes (       -- LangGraph engine: a node's pending writes, kept so a resume replays them
+  thread_id TEXT NOT NULL, checkpoint_ns TEXT NOT NULL DEFAULT '', checkpoint_id TEXT NOT NULL,
+  task_id TEXT NOT NULL, idx INTEGER NOT NULL, channel TEXT NOT NULL, value TEXT NOT NULL, task_path TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id, task_id, idx));
 `;
 
 /** What belongs to one market run's world: cleared when the next run starts (after a copy is kept). Spend (the daily
  *  cap), sessions, relay answers, world facts and business memory stay. */
 const RUN_TABLES = ["events", "runs", "actions", "approvals", "owner_notices", "opt_outs", "sandbox_mail", "prospects", "company_threads",
-  "price_holds", "deferred", "calls", "pipeline", "world_sync", "world_refs", "market_prices", "owner_changes"];
+  "price_holds", "deferred", "calls", "pipeline", "world_sync", "world_refs", "market_prices", "owner_changes",
+  "graph_checkpoints", "graph_writes"];
 
 export class Db {
   readonly sql: DatabaseSync;
