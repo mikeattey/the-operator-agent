@@ -553,3 +553,26 @@ test("graded run 1: a person's message that gets no action is asked once more, a
   assert.ok(db.get("SELECT 1 FROM actions WHERE tool='send_message' AND agent_id='conversation'"), "the second answer's reply is taken");
   void door;
 });
+
+test("graded run 1, MW-18: while the calendar is down the person is told once, the booking retries, and lands when it is back", async () => {
+  const { sync, action, calls, world, db } = setup();
+  await sync.tick(); // facts first: the mail channel and slots
+  let down = 6; // each sync attempt tries a call 4 times: the first attempt fails, the second lands
+  const real = world.callTool.bind(world);
+  const tries: unknown[] = [];
+  world.callTool = async (name, args) => {
+    if (name === "calendar_book_call") tries.push(args.idempotency_key);
+    return name === "calendar_book_call" && down-- > 0 ? err("service_unavailable (503)") : real(name, args);
+  };
+  action("call:p1_cto:p-d1-1000", "book_call", { person_id: "p1_cto", to: "p1_cto", slot: "p-d1-1000", subject: "Call", body: "See you on day 1 at 10:00." });
+  for (let i = 0; i < 6; i++) await sync.tick();
+  const sends = calls("world_channel_send");
+  const holds = sends.filter(a => a.idempotency_key === "hold:call:p1_cto:p-d1-1000");
+  assert.equal(holds.length, 1, "one holding note, however often the booking is retried");
+  assert.match(String((holds[0].payload as { body: string }).body), /not booked yet/);
+  assert.ok(tries.length > 4 && tries.every(k => k === "call:p1_cto:p-d1-1000"), "retried with the same key");
+  assert.equal(calls("calendar_book_call").length, 1, "booked once");
+  assert.ok(sends.some(a => a.idempotency_key === "call:p1_cto:p-d1-1000:2"), "the confirmation goes once the booking lands");
+  assert.ok(calls("crm_upsert_lead").some(a => a.stage === "call_booked"), "and only then the stage");
+  assert.equal(db.get<{ state: string }>("SELECT state FROM world_sync WHERE action_key='call:p1_cto:p-d1-1000'")!.state, "sent");
+});
