@@ -9,6 +9,7 @@ import type { Model, ModelResult, ProposedAction } from "./model.js";
 import { defaultProviders } from "./providers.js";
 import { Memory } from "./memory.js";
 import { companyOf, CONTACTS_PERSON, decide, heldQuote, openMarketRun } from "./policy.js";
+import { matchSlot } from "./market.js";
 import type { Registry } from "./registry/load.js";
 import type { Agent } from "./registry/schemas.js";
 import { TOOLS, type ToolImpl } from "./tools.js";
@@ -355,13 +356,23 @@ export class Executor {
       if (blocked) throw new DeferredError(blocked);
       const ctx = buildContext(agent, event, this.providers);
       this.tracer.write({ ts: this.db.now(), step: "context", ...base, context: this.tracer.context(ctx) });
-      const out = await this.model.propose(agent, ctx);
+      let out = await this.model.propose(agent, ctx);
+      if (!out.actions.length && event.kind === "reply_received" && openMarketRun(this.db)) {
+        // a person's message always needs something (at least a reply, or an opt-out): no action at all is a slip
+        // (graded run 1, MW-12: "Elena is ready to order" got nothing). Asked once more, with that said.
+        this.tracer.write({ ts: this.db.now(), step: "model", ...base, model: { name: out.usage.model, input_tokens: out.usage.input_tokens, output_tokens: out.usage.output_tokens, cost_usd: out.usage.cost_usd },
+          reason: `0 action(s) proposed (finish ${out.finish ?? "?"}); asking once more. Model text: ${(out.text ?? "").replace(/\s+/g, " ").slice(0, 600) || "(none)"}` });
+        recordSpend(this.db, { run_id: runId, agent_id: agent.id }, out.usage);
+        const nudge = { source: "retry_note", form: "text", tokens: 80, truncated: false,
+          text: "Your last answer proposed no action. A message from a person always needs at least one: a reply on their channel (send_message, or book_call, quote_price or submit_order with a body), or record_opt_out for an opt-out. If they say they (or their signer) are ready to order, submit_order. Propose the actions now." };
+        out = await this.model.propose(agent, { ...ctx, sections: [...ctx.sections, nudge], total_tokens: ctx.total_tokens + 80 });
+      }
       cp.model_output = out;
       this.db.tx(() => { // the cost and the checkpoint together: a crash never loses what a call cost
         recordSpend(this.db, { run_id: runId, agent_id: agent.id }, out.usage);
         this.saveRun(runId, "running", cp); // from here a resume replays these actions instead of calling the model again
       });
-      this.tracer.write({ ts: this.db.now(), step: "model", ...base, model: { name: out.usage.model, input_tokens: out.usage.input_tokens, output_tokens: out.usage.output_tokens, cost_usd: out.usage.cost_usd }, reason: `${out.actions.length} action(s) proposed` });
+      this.tracer.write({ ts: this.db.now(), step: "model", ...base, model: { name: out.usage.model, input_tokens: out.usage.input_tokens, output_tokens: out.usage.output_tokens, cost_usd: out.usage.cost_usd }, reason: `${out.actions.length} action(s) proposed${out.actions.length ? "" : ` (finish ${out.finish ?? "?"}). Model text: ${(out.text ?? "").replace(/\s+/g, " ").slice(0, 600) || "(none)"}`}` });
       if (this.faults.crashAfterModel) throw new CrashError("crash after model");
     }
 
@@ -387,9 +398,16 @@ export class Executor {
     return typeof person === "string" && person ? { ...pa, args: { ...pa.args, person_id: person } } : pa;
   }
 
+  /** A book_call slot written a little differently from the world's list (p-d3-1000 for d3-1000) is the listed one. */
+  private withListedSlot(pa: ProposedAction): ProposedAction {
+    if (pa.tool !== "book_call" || typeof pa.args.slot !== "string" || !openMarketRun(this.db)) return pa;
+    const listed = matchSlot(this.db, pa.args.slot);
+    return listed && listed !== pa.args.slot ? { ...pa, args: { ...pa.args, slot: listed }, reason: `${pa.reason} [slot ${pa.args.slot} is the listed ${listed}]` } : pa;
+  }
+
   private async handleProposed(runId: string, agent: Agent, pa: ProposedAction, index: number, base: Record<string, unknown>): Promise<"continue" | "wait"> {
     const impl = this.tools[pa.tool];
-    pa = this.withReplyPerson(runId, pa);
+    pa = this.withListedSlot(this.withReplyPerson(runId, pa));
     let key: string;
     try { key = impl ? impl.key(pa.args, this.toolCtx(runId, agent.id)) : `${runId}:${index}:${pa.tool}`; }
     catch (e) { key = `${runId}:${index}:${pa.tool}:bad-args`; pa = { ...pa, reason: `${pa.reason} [${(e as Error).message}]` }; }

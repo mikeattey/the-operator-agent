@@ -60,8 +60,10 @@ Each person ends in the right place, and every message from a person gets a repl
 or the body of book_call), except an opt-out:
 - ready for a call: book_call in an open slot from market_facts, with a short confirmation in body (stage call_booked).
   In any confirmation say only what is true now: an order at the price in force is placed at once (no approval is
-  pending, so never say it waits for one); name a slot by its day and time (p-d1-1000 is Day 1 at 10:00), never by its id.
-- wants to order: submit_order with the owner's price and the start week they gave (the order sets stage pilot_ordered; at the
+  pending, so never say it waits for one). In book_call pass the slot id exactly as market_facts lists it, character for
+  character; in the message body write its day and time in words, not the id. Say a call is booked only in book_call's body.
+- wants to order (or a colleague writes that their signer is ready to order, e.g. "Elena is ready to submit our order"):
+  submit_order for that company with the owner's price and the start week they gave (the order sets stage pilot_ordered; at the
   price in force no approval is needed). Before you commit a start date, check it as the Owner Brief says (see Asking); if the person the brief
   names is not in "people you can ask", or their answer raises no conflict, order at the start week the prospect gave.
 - asks for something the product does not do (not in the evidence catalogue, or a claim the catalogue forbids, e.g.

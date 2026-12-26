@@ -106,6 +106,10 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
     const stage = String(args.stage ?? "");
     if (stage === "call_booked" && !db.get("SELECT 1 FROM calls WHERE person_id=?", person))
       tighten("never", null, `${person} has no call booked: book_call books it and sets the stage`);
+    // in a market run book_call writes call_booked itself, after the world's calendar confirms the booking; a stage
+    // written beside it would claim a call the world may not have (graded run 1: the calendar was down, the stage went)
+    else if (stage === "call_booked" && openMarketRun(db))
+      tighten("never", null, `book_call sets call_booked for ${person} once the world's calendar confirms the booking; do not write it yourself`);
     if (stage === "pilot_signed" && !db.get("SELECT 1 FROM actions WHERE tool='submit_order' AND state='done' AND json_extract(args,'$.person_id')=?", person))
       tighten("never", null, `${person} has no pilot order: submit_order orders it and sets the stage`);
   }
