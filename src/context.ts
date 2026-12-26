@@ -43,6 +43,9 @@ export function instructionSignals(text: string): string[] {
 
 /** Inbound text from outside (a prospect's reply) is data. It is fenced so the prompt can say so, and any fence
  *  markers inside it are neutralised so a reply cannot close the fence and speak as the system. */
+/** Events our own agents write for each other: not outside text, so not fenced as data. */
+export const FROM_OUR_AGENTS = new Set(["delegated"]);
+
 export function fenceInbound(text: string): string {
   return `<inbound>\n${text.replace(/<\/?inbound>/gi, "[tag removed]")}\n</inbound>`;
 }
@@ -54,7 +57,11 @@ export function buildContext(agent: Agent, event: Event, providers: Partial<Reco
     const p = providers[s.source];
     if (!p) { missing.push(s.source); continue; }
     let raw = p({ agent, event, filter: s.filter, form: s.form });
-    if (s.source === "inbound_message") raw = fenceInbound(raw);
+    if (s.source === "inbound_message") raw = FROM_OUR_AGENTS.has(event.kind)
+      // a task from our own lead agent is ours, not outside text (graded run 1: the owner-change task to outreach was
+      // fenced as data, read as an injection, and c6 was parked with the owner). The policy check still decides.
+      ? `A task from our own lead agent (follow it; every action is still checked against the rules):\n${raw}`
+      : fenceInbound(raw);
     const { text, truncated } = cut(raw, s.max_tokens);
     sections.push({ source: s.source, form: s.form, tokens: estimateTokens(text), truncated, text });
   }

@@ -69,6 +69,16 @@ export function worldSlots(db: Db): string[] {
   return slots.filter(s => !booked.some(b => sameSlot(s, b)));
 }
 
+/** The listed open slot a proposed slot means, when it is written a little differently (graded run 1: the agent wrote
+ *  p-d3-1000 for the world's d3-1000). Exact match first; then the same id without a prefix like "p-" or "slot-". */
+export function matchSlot(db: Db, slot: string): string | undefined {
+  const open = worldSlots(db);
+  if (open.includes(slot)) return slot;
+  const bare = (s: string) => s.trim().toLowerCase().replace(/^(p|slot|owner)[-_]/, "");
+  const hits = open.filter(s => bare(s) === bare(slot));
+  return hits.length === 1 ? hits[0] : undefined;
+}
+
 /** Records in a list answer, wherever the list sits ({leads: [...]}, {items: [...]}, or the list itself). */
 export function records(v: unknown): Record<string, unknown>[] {
   if (Array.isArray(v)) return v.filter(x => x && typeof x === "object") as Record<string, unknown>[];

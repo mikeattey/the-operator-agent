@@ -12,6 +12,9 @@ export interface ProposedAction {
 export interface ModelResult {
   actions: ProposedAction[];
   usage: { model: string; input_tokens: number; output_tokens: number; cost_usd: number };
+  /** The model's text beside its tool calls, and why it stopped: traced when it proposes nothing. */
+  text?: string;
+  finish?: string;
 }
 
 export interface Model {

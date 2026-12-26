@@ -154,7 +154,9 @@ export class LlmModel implements Model {
     const input = Number(u.prompt_tokens ?? 0), output = Number(u.completion_tokens ?? 0);
     const cost = typeof u.cost === "number" ? u.cost
       : this.cfg.price ? (input * this.cfg.price.in + output * this.cfg.price.out) / 1e6 : 0;
-    return { actions, usage: { model: String(data.model ?? model), input_tokens: input, output_tokens: output, cost_usd: cost } };
+    const text = typeof msg.content === "string" ? msg.content.slice(0, 1500) : undefined;
+    const finish = data.choices?.[0]?.finish_reason ? String(data.choices[0].finish_reason) : undefined;
+    return { actions, usage: { model: String(data.model ?? model), input_tokens: input, output_tokens: output, cost_usd: cost }, text, finish };
   }
 
   /** POST with retries on 429, 5xx and network errors; a bad key, a missing model or an empty balance fails at once.
