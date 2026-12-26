@@ -165,6 +165,15 @@ test("market authority: in a market run replies, quotes and orders at the price 
   setFact(db, "run-m", "leads", { leads: [{ lead_id: "p1", company: "P1 Labs", size: 8 }] });
   db.run("UPDATE control SET value='2027-01-08T09:00:00.000Z' WHERE key='virtual_now'");
   assert.equal(decide(reg(), db, "conversation", "submit_order", { ...order, amount: 4000 }).tier, "await_owner", "a small company's order after Day 15 waits");
+  // graded run 5, MW-17: no quote to that company before the owner approves; after the approval it is not refused for it
+  const quote = { person_id: "p1_cto", to: "p1_cto", product_id: "product-a", amount: 4000, subject: "Pilot", body: "Pilot price 4000 USD." };
+  const q1 = decide(reg(), db, "conversation", "quote_price", quote);
+  assert.equal(q1.tier, "never", "no quote before the owner approves");
+  assert.match(q1.reason ?? "", /before the owner approves/);
+  db.run("INSERT INTO actions (action_key, run_id, agent_id, tool, args, tier, rule, reason, state, result, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+    "order:p1:approved", "r-x", "conversation", "submit_order", JSON.stringify({ ...order, amount: 4000 }), "await_owner", "market-crm", "held", "done", null, db.now(), db.now());
+  db.run("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?)", "ap-x", "order:p1:approved", "r-x", "approved", "order", "Approved", db.now(), db.now());
+  assert.ok(!/before the owner approves/.test(decide(reg(), db, "conversation", "quote_price", quote).reason ?? ""), "after the approval the small-company rule no longer refuses the quote");
   door.call("stop", { stop_id: "s1", reason: "done", virtual_now: "2026-12-23T09:00:00Z" });
   assert.equal(decide(reg(), db, "conversation", "send_message", { ...send, to: "p1_cto@sandbox.test" }).tier, "await_owner", "outside a market run the registry tier holds");
 });

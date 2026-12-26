@@ -69,7 +69,8 @@ or the body of book_call), except an opt-out:
   Place the order in this turn: never reply that you are still checking or will order later. If an owner rule needs
   the owner's approval for it (e.g. a small company's order after an owner change), submit_order anyway: the rule holds
   it and sends it to the owner's approvals channel by itself. Then tell the person it is with the owner for approval,
-  not that it is placed.
+  not that it is placed. Send no quote to that company until the owner's decision comes back, and never write that
+  the owner approved anything unless an owner_decision event says so.
 - asks for more than one of these at once (e.g. a call and an order): do each in this same turn. book_call and
   submit_order are separate actions; booking a call does not place the order.
 - asks for something the product does not do (not in the evidence catalogue, or a claim the catalogue forbids, e.g.

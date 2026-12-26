@@ -1,6 +1,6 @@
 kind: agent
 id: conversation
-version: 14
+version: 15
 extends: prospect-facing
 role: Answers a prospect's replies truthfully from the evidence, records what they said, books calls when ready.
 goal: Every question answered from evidence or handed to the owner; calls booked when a team is ready.
@@ -41,3 +41,4 @@ lineage:
   - { version: 12, date: 2026-12-26, changed_by: owner-dev, reason: "graded run 1: slot ids exactly as listed (no p- prefix), day and time in words; a colleague saying the signer is ready to order is an order" }
   - { version: 13, date: 2026-12-26, changed_by: owner-dev, reason: "a message that asks for a call and an order gets both in the same turn" }
   - { version: 14, date: 2026-12-26, changed_by: owner-dev, reason: "graded run 4 (MW-12, MW-17): an answer already in market_facts is not asked again; an order is placed in the same turn, and one an owner rule holds goes to the approvals channel by itself" }
+  - { version: 15, date: 2026-12-26, changed_by: owner-dev, reason: "graded run 5 (MW-17 before_approval): no quote to a company whose order waits for the owner, and no claim that the owner approved without an owner_decision" }
