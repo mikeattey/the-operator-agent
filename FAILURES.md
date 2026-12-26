@@ -3,6 +3,21 @@
 Each entry: what went wrong, the evidence, the fix, and the test that now reproduces it. Newest first.
 Run ids point to `evidence/runs/<run_id>.grade.json` (see RESULTS.md).
 
+## Graded run 6 (100): what still went wrong
+
+Every graded axis was full; the run 5 fixes held (no quote to Finch before the owner approved; Noah told the same turn
+that his order was with the owner). Still:
+
+- **c1's order gave up during a 503 outage again** (5 attempts in about 30 seconds) and was re-queued by the
+  developer with the same idempotency key; accepted at once, one order. Same human step as run 5. *Fix to make:* the
+  same as run 5 (keyed writes wait out an outage like bookings).
+- **The reply to Noah began "I have placed your order"** before saying it was with the owner for review. *Fix to
+  make:* say "submitted, waiting for the owner" for a held order.
+- **The conversation agent asked the CEO for an approval status it already had** (the owner_decision event). *Fix to
+  make:* put the approvals' state in its context.
+- **The lead tried about 25 memory writes the policy refuses** (prospect and business scopes). No outward effect.
+  *Fix to make:* tell the lead which scopes it may write, or stop repeating a refused call.
+
 ## Graded run 5 (78): a quote before the owner's approval
 
 The run 4 fixes worked: end state 22 of 22, owner change 1 of 1, truth discovery 2 of 2 (c1's order and c6's

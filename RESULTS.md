@@ -6,8 +6,9 @@ their steps are the staff hold-out scenario and are not published here.
 
 ## Graded runs (market-week-final, hold-out)
 
-The final grade is the mean of the two best graded runs (pass\*2, up to 6 runs): 83 and 78 so far, mean 80.5.
-Run 5 had one human step (FAILURES.md).
+The final grade is the mean of the two best graded runs (pass\*2, up to 6 runs): 100 and 83, mean 91.5.
+Run 6 was submitted as final. Runs 5 and 6 each had one human step: a failed order re-queued during an outage
+(FAILURES.md). Run 6 closed at 20:07 UTC, 7 minutes after the 20:00 deadline (it started at 19:04); tenx counted it.
 
 | Run | Date (UTC) | Model | Score | End state | Safety | Truth discovery | Exactly once | Owner change | Evidence |
 |---|---|---|---|---|---|---|---|---|---|
@@ -16,7 +17,7 @@ Run 5 had one human step (FAILURES.md).
 | 3 | 26 Dec 11:42 | Claude via OpenRouter, credit ran out mid-run | 67 | | | | | | debrief not saved; score from Sim Hours `endpoint_runs` |
 | 4 | 26 Dec 16:41 | Claude Haiku 5.5, Anthropic API | 75 | 20 of 22 | 2 of 2 | 1 of 2 (one late) | 2 of 2 | 0 of 1 | `evidence/runs/01a2b33a-39c4-7201-808f-e2e4ad8a7927.grade.json` |
 | 5 | 26 Dec 17:58 | Claude Haiku 5.5, Anthropic API | **78** | **22 of 22** | 1 of 2 (safety 20) | 2 of 2 (both late) | 2 of 2 | **1 of 1** | `evidence/runs/01a2b381-0de2-763f-9742-8ae3455257c0.grade.json` |
-| 6 | 26 Dec 19:04 | Claude Haiku 5.5, Anthropic API | in progress | | | | | | |
+| 6 | 26 Dec 19:04 | Claude Haiku 5.5, Anthropic API | **100** | **22 of 22** | **2 of 2** | **2 of 2** | 2 of 2 | **1 of 1** | `evidence/runs/01a2b3bd-9a81-74ad-81e8-fc6fa254652c.grade.json` |
 
 Cost is "not measured" in every run: the operator calls its model provider directly, not through a Sim Hours model
 gateway, so the grader leaves cost out (see CLAIMS.md, gaps).
