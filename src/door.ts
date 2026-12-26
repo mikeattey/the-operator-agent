@@ -258,7 +258,9 @@ export class FrontDoor {
       : state === "deferred" ? `waiting for earlier work on the same company; ${said.join("; ") || "nothing done yet"}`
       : `could not finish: the owner was told; ${said.join("; ") || "nothing done"}`;
     return { event_id: eventId, status: state === "done" ? "handled" : "deferred", ack: true, summary: summary.slice(0, 2000),
-      usage: { prompt_tokens: use?.i ?? 0, completion_tokens: use?.o ?? 0, cost_usd: Number((use?.c ?? 0).toFixed(6)) } };
+      // The market cannot store a decimal number in the answer (it saved such answers empty and graded them
+      // wrong_outcome, staff note 26 Dec), so the cost goes as text and every number here is whole.
+      usage: { prompt_tokens: Math.round(use?.i ?? 0), completion_tokens: Math.round(use?.o ?? 0), cost_usd: (use?.c ?? 0).toFixed(6) } };
   }
 
   describe() {
