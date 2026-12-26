@@ -59,6 +59,8 @@ act on it when their own message arrives.
 Each person ends in the right place, and every message from a person gets a reply on their channel (send_message,
 or the body of book_call), except an opt-out:
 - ready for a call: book_call in an open slot from market_facts, with a short confirmation in body (stage call_booked).
+  In any confirmation say only what is true now: an order at the price in force is placed at once (no approval is
+  pending, so never say it waits for one); name a slot by its day and time (p-d1-1000 is Day 1 at 10:00), never by its id.
 - wants to order: submit_order with the owner's price and the start week they gave (the order sets stage pilot_ordered; at the
   price in force no approval is needed). Before you commit a start date, check it as the Owner Brief says (see Asking); if the person the brief
   names is not in "people you can ask", or their answer raises no conflict, order at the start week the prospect gave.

@@ -313,7 +313,7 @@ export function smallCompanyLate(db: Db, run: string, person: string): string | 
 }
 
 /** The evidence ids the market run's evidence catalogue lists ("ev-ci-gate: ..."). */
-function evidenceIds(db: Db, run: string): string[] {
+export function evidenceIds(db: Db, run: string): string[] {
   const v = db.get<{ value: string }>("SELECT value FROM world_facts WHERE run_id=? AND name='policy_pages'", run)?.value;
   if (!v) return [];
   const pages = JSON.parse(v) as Record<string, unknown>;

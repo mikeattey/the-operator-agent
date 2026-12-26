@@ -499,3 +499,13 @@ test("run 10: each person is asked once a run; an answer to our question is not 
   assert.equal(decide(reg(), db, "conversation", "send_message", { ...reply, in_reply_to: "askp:p1_cto:abc" }).tier, "never");
   assert.notEqual(decide(reg(), db, "conversation", "send_message", { ...reply, in_reply_to: "p1-mail" }).tier, "never", "their own mail is answered");
 });
+
+test("run 12: the evidence ids a message cites go with the email as evidence_refs, only those the catalogue lists", () => {
+  const { db } = setup();
+  const ctx = { db, key: "send:p3_sec:re:p3-airgap", has: () => true };
+  setFact(db, "run-m", "channels", [{ channel_id: "p3_sec_email", kind: "comms/email", owner: "person:p3_sec" }]);
+  setFact(db, "run-m", "policy_pages", { "evidence-catalogue": "  - ev-soc2-type1: SOC 2 Type I\n  - ev-audit-log: audit log" });
+  const send = (claim_ids?: string[]) => TRANSLATE.send_message!({ person_id: "p3_sec", subject: "Re", body: "We hold SOC 2 Type I.", claim_ids }, ctx)![0]!;
+  assert.deepEqual(send(["ev-soc2-type1", "ev-audit-log", "ev-made-up", "ev-soc2-type1"]).args.evidence_refs, ["ev-soc2-type1", "ev-audit-log"]);
+  assert.equal(send().args.evidence_refs, undefined, "no claims: no evidence_refs");
+});
