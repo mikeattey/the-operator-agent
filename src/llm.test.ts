@@ -188,3 +188,20 @@ test("NVIDIA's API: its own key is used first (the OpenRouter key stays), and no
   assert.equal(p.calls[0].body.temperature, 0);
   assert.equal(r.usage.cost_usd, 0);
 });
+
+test("Anthropic's API: its own key, its own model names, no temperature, and the cost from its list prices", async () => {
+  const c = llmConfig({ LLM_API_KEY: "or-key", ANTHROPIC_API_KEY: "an-key", LLM_BASE_URL: "https://api.anthropic.com/v1" });
+  assert.equal(c.apiKey, "an-key");
+  assert.equal(c.thinking, true, "no NVIDIA-only switch is sent");
+  const p = provider(ok({ content: "ok" }, { prompt_tokens: 1_000_000, completion_tokens: 100_000 }, "claude-sonnet-5-5"));
+  const r = await new LlmModel(c, () => reg, p).propose(conversation, ctx);
+  assert.equal(p.calls[0].body.model, conversation.model.name.replace(/^anthropic\//, "").replace(/\./g, "-"));
+  assert.match(p.calls[0].body.model, /^claude-[a-z]+-\d+-\d+$/);
+  assert.equal(p.calls[0].body.temperature, undefined);
+  assert.equal(p.calls[0].body.usage, undefined);
+  assert.equal(p.calls[0].body.chat_template_kwargs, undefined);
+  assert.equal(p.calls[0].body.messages[0].role, "system");
+  assert.equal(typeof p.calls[0].body.messages[0].content, "string", "no OpenRouter cache marker");
+  const expect = p.calls[0].body.model === "claude-haiku-5-5" ? 0.1 + 0.05 : 2 + 1;
+  assert.ok(Math.abs(r.usage.cost_usd - expect) < 1e-9, `cost ${r.usage.cost_usd} at list price`);
+});

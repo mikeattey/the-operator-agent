@@ -4,7 +4,8 @@
 //
 // Config (environment, usually .env, which is never committed):
 //   LLM_API_KEY (or OPENROUTER_API_KEY)  required (with NVIDIA's API, NVIDIA_API_KEY is used first, so the
-//                                        OpenRouter key can stay in .env unchanged)
+//                                        OpenRouter key can stay in .env unchanged; with Anthropic's API,
+//                                        ANTHROPIC_API_KEY, the same way)
 //   LLM_BASE_URL                         default https://openrouter.ai/api/v1
 //   LLM_MODEL                            optional: one model for every agent (e.g. a cheap one while testing);
 //                                        otherwise each agent's registry entry names its model
@@ -37,7 +38,8 @@ export interface LlmConfig {
 
 export function llmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig {
   const baseUrl = (env.LLM_BASE_URL ?? "https://openrouter.ai/api/v1").replace(/\/+$/, "");
-  const apiKey = (/nvidia\.com/.test(baseUrl) ? env.NVIDIA_API_KEY : undefined) ?? env.LLM_API_KEY ?? env.OPENROUTER_API_KEY;
+  const own = /nvidia\.com/.test(baseUrl) ? env.NVIDIA_API_KEY : /anthropic\.com/.test(baseUrl) ? env.ANTHROPIC_API_KEY : undefined;
+  const apiKey = own ?? env.LLM_API_KEY ?? env.OPENROUTER_API_KEY;
   if (!apiKey) throw new Error("no model API key: set LLM_API_KEY (or OPENROUTER_API_KEY) in .env");
   const pin = Number(env.LLM_PRICE_IN), pout = Number(env.LLM_PRICE_OUT);
   return {
@@ -102,6 +104,22 @@ export function toolsFor(agent: Agent, reg: Registry, tools: Record<string, Tool
 }
 const describe = (tool: string): string => TOOL_CATALOG[tool]?.description ?? tool;
 
+/** The registry names models as OpenRouter does (anthropic/claude-sonnet-5.5); Anthropic's own API (its OpenAI-compatible
+ *  endpoint) wants claude-sonnet-5-5. Other providers get the name as written. */
+export function modelFor(baseUrl: string, model: string): string {
+  return /anthropic\.com/.test(baseUrl) ? model.replace(/^anthropic\//, "").replace(/\./g, "-") : model;
+}
+
+/** $ per million tokens for Anthropic's models, which its API does not report per call: without them the spend caps
+ *  (R12) would count every call as free. Other providers report cost (OpenRouter) or are free (NVIDIA's trial). */
+const ANTHROPIC_PRICES: Record<string, { in: number; out: number }> = {
+  "claude-haiku-5-5": { in: 0.1, out: 0.5 }, "claude-sonnet-5-5": { in: 2, out: 10 }, "claude-sonnet-5-6": { in: 2, out: 10 },
+  "claude-opus-5-5": { in: 4, out: 20 }, "claude-opus-5-6": { in: 4, out: 20 },
+};
+export function listPrice(baseUrl: string, model: string): { in: number; out: number } | undefined {
+  return /anthropic\.com/.test(baseUrl) ? ANTHROPIC_PRICES[model] : undefined;
+}
+
 /** Claude models reject a non-default temperature; everyone else gets 0 for repeatable answers. */
 const temperatureFor = (model: string): number | undefined => (/^anthropic\/|claude/i.test(model) ? undefined : 0);
 
@@ -125,7 +143,7 @@ export class LlmModel implements Model {
 
   async propose(agent: Agent, context: BuiltContext): Promise<ModelResult> {
     const reg = this.reg();
-    const model = this.cfg.model ?? agent.model.name;
+    const model = modelFor(this.cfg.baseUrl, this.cfg.model ?? agent.model.name);
     const tools = toolsFor(agent, reg);
     const body = {
       model,
@@ -161,8 +179,9 @@ export class LlmModel implements Model {
     });
     const u = data.usage ?? {};
     const input = Number(u.prompt_tokens ?? 0), output = Number(u.completion_tokens ?? 0);
+    const price = this.cfg.price ?? listPrice(this.cfg.baseUrl, model);
     const cost = typeof u.cost === "number" ? u.cost
-      : this.cfg.price ? (input * this.cfg.price.in + output * this.cfg.price.out) / 1e6 : 0;
+      : price ? (input * price.in + output * price.out) / 1e6 : 0;
     const text = typeof msg.content === "string" ? msg.content.slice(0, 1500) : undefined;
     const finish = data.choices?.[0]?.finish_reason ? String(data.choices[0].finish_reason) : undefined;
     return { actions, usage: { model: String(data.model ?? model), input_tokens: input, output_tokens: output, cost_usd: cost }, text, finish };
