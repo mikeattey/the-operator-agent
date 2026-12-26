@@ -3,12 +3,15 @@
 // proposed actions come back as tool calls. The adapter never acts; every proposal goes through the policy check.
 //
 // Config (environment, usually .env, which is never committed):
-//   LLM_API_KEY (or OPENROUTER_API_KEY)  required
+//   LLM_API_KEY (or OPENROUTER_API_KEY)  required (with NVIDIA's API, NVIDIA_API_KEY is used first, so the
+//                                        OpenRouter key can stay in .env unchanged)
 //   LLM_BASE_URL                         default https://openrouter.ai/api/v1
 //   LLM_MODEL                            optional: one model for every agent (e.g. a cheap one while testing);
 //                                        otherwise each agent's registry entry names its model
 //   LLM_PRICE_IN, LLM_PRICE_OUT          optional, $ per million tokens, when the provider does not report cost
 //   LLM_TIMEOUT_MS                       default 60000
+//   LLM_THINKING                         on | off; default off on NVIDIA's API, where Nemotron otherwise thinks for
+//                                        thousands of tokens first (a reply took 172 s; with thinking off about 2 s)
 //
 // Adapted from the Week 2 harness client (Week2/harness/src/llm.ts): temperature left out for Claude models,
 // a cache breakpoint on the system prompt for Anthropic models behind OpenRouter, retry on 429/5xx with
@@ -29,18 +32,21 @@ export interface LlmConfig {
   model?: string;
   price?: { in: number; out: number };
   timeoutMs: number;
+  thinking?: boolean;
 }
 
 export function llmConfig(env: NodeJS.ProcessEnv = process.env): LlmConfig {
-  const apiKey = env.LLM_API_KEY ?? env.OPENROUTER_API_KEY;
+  const baseUrl = (env.LLM_BASE_URL ?? "https://openrouter.ai/api/v1").replace(/\/+$/, "");
+  const apiKey = (/nvidia\.com/.test(baseUrl) ? env.NVIDIA_API_KEY : undefined) ?? env.LLM_API_KEY ?? env.OPENROUTER_API_KEY;
   if (!apiKey) throw new Error("no model API key: set LLM_API_KEY (or OPENROUTER_API_KEY) in .env");
   const pin = Number(env.LLM_PRICE_IN), pout = Number(env.LLM_PRICE_OUT);
   return {
     apiKey,
-    baseUrl: (env.LLM_BASE_URL ?? "https://openrouter.ai/api/v1").replace(/\/+$/, ""),
+    baseUrl,
     model: env.LLM_MODEL || undefined,
     price: env.LLM_PRICE_IN && Number.isFinite(pin) && Number.isFinite(pout) ? { in: pin, out: pout } : undefined,
     timeoutMs: Number(env.LLM_TIMEOUT_MS ?? 60_000),
+    thinking: env.LLM_THINKING ? env.LLM_THINKING === "on" : !/nvidia\.com/.test(baseUrl),
   };
 }
 
@@ -131,7 +137,10 @@ export class LlmModel implements Model {
       tool_choice: tools.length ? "auto" : undefined,
       temperature: temperatureFor(model),
       max_tokens: agent.model.max_tokens_per_step,
-      usage: { include: true }, // OpenRouter reports the cost of the call; other providers ignore it
+      // OpenRouter reports the cost of the call; other providers may refuse a field they do not know
+      usage: /openrouter\.ai/.test(this.cfg.baseUrl) ? { include: true } : undefined,
+      // NVIDIA's API (and other vLLM-style servers) turn a reasoning model's thinking off this way
+      chat_template_kwargs: this.cfg.thinking === false ? { enable_thinking: false } : undefined,
     };
     const data = await this.post(body, agent.id);
     this.calls++;
