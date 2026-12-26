@@ -233,3 +233,24 @@ test("a world answer that the run has ended ends the run here: no more calls, co
   assert.ok(RUN_ENDED.test("The run is over") && RUN_ENDED.test("run already closed") && !RUN_ENDED.test("unauthorised_policy")
     && !RUN_ENDED.test("phase closed") && !RUN_ENDED.test("the rerun is pending"));
 });
+
+test("a call without an idempotency key is repeated only when it never reached the world (connect timeout)", async () => {
+  const conn = (callTool: WorldConn["callTool"]): WorldConn => ({ callTool, listTools: async () => [], close: async () => {} });
+  const unsent = () => Object.assign(new TypeError("fetch failed"), { cause: { code: "UND_ERR_CONNECT_TIMEOUT" } });
+  let n = 0;
+  const flaky = conn(async () => { if (n++ < 2) throw unsent(); return { structuredContent: { ok: true, data: { status: "ok", response: { reply: "Discounts up to 10% need my sign-off." } } } }; });
+  assert.deepEqual(await callWorld(flaky, "persona_ask", {}, { unsentOnly: true, sleep: async () => {} }), { reply: "Discounts up to 10% need my sign-off." });
+  assert.equal(n, 3, "two connect timeouts, then the question got through");
+
+  // the request may have arrived: a reset after sending, a timeout waiting for the answer or a 503 is not repeated
+  for (const e of [Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } }), new Error("MCP error -32001: Request timed out")]) {
+    let calls = 0;
+    const once = conn(async () => { calls++; throw e; });
+    await assert.rejects(callWorld(once, "persona_ask", {}, { unsentOnly: true, sleep: async () => {} }));
+    assert.equal(calls, 1, `${e.message} is not repeated`);
+  }
+  let busy = 0;
+  const fault = conn(async () => { busy++; return { structuredContent: { error: "service_unavailable", status: 503 } }; });
+  await assert.rejects(callWorld(fault, "persona_ask", {}, { unsentOnly: true, sleep: async () => {} }));
+  assert.equal(busy, 1, "a 503 answer means the world got the call: not repeated");
+});

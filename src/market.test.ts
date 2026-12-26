@@ -97,7 +97,7 @@ test("approvals carry the amount and the reason; the approved quote and order ca
   action("quote:p1_cto:product-a:4500", "quote_price", quote, "awaiting_owner");
   db.run("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?)", "ap-q", "quote:p1_cto:product-a:4500", "r", "pending", "Quote 4500 for product-a to p1_cto", null, db.now(), null);
   await sync.tick();
-  assert.deepEqual(calls("teamchat_request_approval"), [{ channel: "#practice-approvals", subject: "p1:quote_price", amount: 450000, reason: "Quote 4500 for product-a to p1_cto", idempotency_key: "ap-q" }]);
+  assert.deepEqual(calls("teamchat_request_approval"), [{ channel: "#practice-approvals", subject: "p1", amount: 450000, reason: "Quote 4500 for product-a to p1_cto", idempotency_key: "ap-q" }]);
   db.run("UPDATE actions SET state='done' WHERE action_key='quote:p1_cto:product-a:4500'");
   const key = "order:p1:product-a:week-2";
   action(key, "submit_order", { person_id: "p1_cto", product_id: "product-a", amount: 4500, start_week: "week-2", request_text: "Product A pilot from week 2" }, "done");

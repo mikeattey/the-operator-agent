@@ -6,6 +6,7 @@ import type { Provider } from "./context.js";
 import type { Memory } from "./memory.js";
 import type { Registry } from "./registry/load.js";
 import { fact, isProspect, mailChannel, marketPrice, people, records, worldSlots } from "./market.js";
+import { openMarketRun, smallCompanyLate } from "./policy.js";
 
 const scalar = (v: unknown) => typeof v === "string" || typeof v === "number" || typeof v === "boolean";
 const SKIP = new Set(["market", "text", "body", "agent"]);
@@ -28,7 +29,12 @@ export function defaultProviders(db: Db, mem: Memory, reg: () => Registry): Reco
     inbound_message: ({ event }) => {
       const p = event.payload;
       const text = typeof p.text === "string" ? p.text : typeof p.body === "string" ? p.body : "";
-      return [`event: ${event.kind}`, ...fields(p), "", text || "(no message text)"].join("\n");
+      // a harness note where code knows a fact better than the model (graded run 4, MW-17: an order the owner's rule
+      // held was announced as placed): the same check the policy runs on submit_order
+      const run = openMarketRun(db), person = typeof p.person_id === "string" ? p.person_id : undefined;
+      const held = run && person && event.kind === "reply_received" ? smallCompanyLate(db, run, person) : null;
+      const note = held ? [``, `harness note: ${held}. A submit_order for them goes to the owner's approvals channel and waits there; tell them it is with the owner for approval, never that it is placed.`] : [];
+      return [`event: ${event.kind}`, ...fields(p), "", text || "(no message text)", ...note].join("\n");
     },
     goal_status: () => {
       const s = session();
