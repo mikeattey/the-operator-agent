@@ -218,6 +218,33 @@ test("deliver waits for the agents and answers handled with what they did; a ret
   db.close();
 });
 
+test("the deliver answer has no decimal number in it: the cost goes as text", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "door-"));
+  const db = new Db(join(dir, "state.db"));
+  db.clock = virtualClock(db);
+  const reg = loadRegistry(REPO);
+  const scripted = new ScriptedModel(agent => agent.id === "conversation"
+    ? [{ tool: "update_pipeline_stage", args: { person_id: "p1_cto", stage: "qualified", reason: "ready for a call" }, reason: "ready" }] : []);
+  const model = { propose: async (agent: Parameters<ScriptedModel["propose"]>[0], ctx: Parameters<ScriptedModel["propose"]>[1]) => {
+    const r = await scripted.propose(agent, ctx);
+    return { ...r, usage: { ...r.usage, cost_usd: 0.001438 } };
+  } };
+  const ex = new Executor({ db, reg, model, tracer: new Tracer(null) });
+  const door = new FrontDoor({ db, reg: () => reg, ingest: (k, p, key) => ex.ingest(k, p, key), version: "0.1.0", eventLog: null, answerWithinMs: 3000 });
+  door.call("start_session", session("run-1"));
+  db.run("UPDATE events SET state='done'");
+  const answer = door.callAsync("deliver", { event_id: "p1-mail", kind: "mail.received", virtual_now: "2026-12-23T09:00:00Z", payload: { body: "Ready to book a call", lead_id: "p1", from_person: "p1_cto" } });
+  setTimeout(() => void ex.runAll(), 50);
+  const a = await answer as { status: string; usage: { cost_usd: unknown } };
+  assert.equal(a.status, "handled", JSON.stringify(a));
+  assert.equal(typeof a.usage.cost_usd, "string");
+  assert.match(String(a.usage.cost_usd), /^0\.00[0-9]+$/, "the real cost, as text");
+  const numbers: number[] = [];
+  JSON.stringify(a, (_k, v) => { if (typeof v === "number") numbers.push(v); return v; });
+  assert.ok(numbers.every(Number.isInteger), `a decimal number in ${JSON.stringify(a)}`);
+  db.close();
+});
+
 test("deliver waits until just before the relay item's own deadline, else the fixed wait; never past 10 minutes", () => {
   const now = 1_800_000_000_000;
   assert.equal(waitUntil(45_000, now + 90_000, now), now + 86_000);
