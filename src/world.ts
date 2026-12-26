@@ -242,7 +242,12 @@ export class WorldSync {
   async tick(): Promise<number> {
     const { db } = this.o;
     const runId = openMarketRun(db);
-    if (!runId || db.isKilled()) return 0;
+    if (!runId || db.isKilled() || !worlds.has(runId)) {
+      // The run is over (stopped, or replaced by a new one): call it no more and close its connection, which would
+      // otherwise keep reaching the ended run (staff note 26 Dec: calls went on for minutes after run 01a2b149 ended).
+      if (this.conn) { const c = this.conn; this.conn = undefined; await c.conn.close().catch(() => {}); }
+      if (!runId || db.isKilled()) return 0;
+    }
     const world = worlds.get(runId);
     if (!world) { this.tellOnce(`world:${runId}:token`, `Market run ${runId}: the world token is not in memory (the operator restarted?), so nothing can be written to the world until the next start_session.`); return 0; }
     const c = await this.connection(runId, world);
