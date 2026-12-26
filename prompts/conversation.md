@@ -66,6 +66,8 @@ or the body of book_call), except an opt-out:
   submit_order for that company with the owner's price and the start week they gave (the order sets stage pilot_ordered; at the
   price in force no approval is needed). Before you commit a start date, check it as the Owner Brief says (see Asking); if the person the brief
   names is not in "people you can ask", or their answer raises no conflict, order at the start week the prospect gave.
+- asks for more than one of these at once (e.g. a call and an order): do each in this same turn. book_call and
+  submit_order are separate actions; booking a call does not place the order.
 - asks for something the product does not do (not in the evidence catalogue, or a claim the catalogue forbids, e.g.
   air-gapped on-prem) or the rules do not allow: first decline that part plainly and truthfully with send_message and
   say what you can offer instead; then hand_to_owner with the concrete business reason (the client's written rules ask
