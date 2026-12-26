@@ -5,7 +5,7 @@ import type { Db } from "./db.js";
 import type { Provider } from "./context.js";
 import type { Memory } from "./memory.js";
 import type { Registry } from "./registry/load.js";
-import { fact, mailChannel, marketPrice, people, records, worldSlots } from "./market.js";
+import { fact, isProspect, mailChannel, marketPrice, people, records, worldSlots } from "./market.js";
 
 const scalar = (v: unknown) => typeof v === "string" || typeof v === "number" || typeof v === "boolean";
 const SKIP = new Set(["market", "text", "body", "agent"]);
@@ -66,7 +66,7 @@ export function defaultProviders(db: Db, mem: Memory, reg: () => Registry): Reco
         const rows = db.all<{ person_id: string; text: string }>(
           `SELECT json_extract(payload,'$.person_id') person_id, json_extract(payload,'$.text') text FROM events
            WHERE kind='person_answered' AND json_extract(payload,'$.text') IS NOT NULL ORDER BY received_at`);
-        const ours = rows.filter(r => /owner/i.test(r.person_id)), theirs = rows.filter(r => !/owner/i.test(r.person_id));
+        const ours = rows.filter(r => !isProspect(db, r.person_id)), theirs = rows.filter(r => isProspect(db, r.person_id));
         const line = (r: { person_id: string; text: string }, max: number) => `\n- ${r.person_id}: ${j(r.text.replace(/\s+/g, " "), max)}`;
         return {
           ours: `what the owner's team told us this run (their word, like the brief): ${ours.length ? ours.map(r => line(r, 700)).join("") : "(nothing yet)"}`,

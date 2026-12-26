@@ -352,6 +352,17 @@ export function people(view: unknown): string[] {
   return [...out].map(([id, what]) => what ? `${id} (${what})` : id);
 }
 
+/** Whether a person is a prospect (someone we sell to), as the world labels them: its personas carry a role, and every
+ *  prospect's starts with "prospect" (practice: prospect-cto; graded: prospect-founder, prospect-contractor...), while
+ *  the owner's team has owner, ops-lead, finance-controller. Our own prospects table (from the leads and from people
+ *  who write in) covers a persona with no role. Anyone else is on the owner's side. */
+export function isProspect(db: Db, personId: string): boolean {
+  const view = fact<{ personas?: { id?: unknown; persona_id?: unknown; role?: unknown }[] }>(db, "view");
+  const persona = Array.isArray(view?.personas) ? view!.personas!.find(p => (p.id ?? p.persona_id) === personId) : undefined;
+  if (typeof persona?.role === "string" && /^prospect/i.test(persona.role)) return true;
+  return !!db.get("SELECT 1 FROM prospects WHERE person_id=?", personId);
+}
+
 // ------------------------------------------------------------------ the registry as the market run sees it
 
 /** The registry with the open market run folded in: the world's open slots are the owner's open slots, and a market
