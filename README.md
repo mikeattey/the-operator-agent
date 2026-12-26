@@ -12,6 +12,7 @@ contract v1 in market runs.
 | Practice (market-week-practice) | Claude Haiku 5.5 | **100** | `evidence/runs/01a2b326-53e1-7796-bd74-e5a20daed2f4.grade.json` |
 | Graded run 2 (market-week-final) | Claude Sonnet 5.5 via OpenRouter | **83** | `evidence/runs/01a2b1db-9eaf-7276-8554-47c0b417e05a.grade.json` |
 | Graded run 5 | Claude Haiku 5.5 | 78 (end state 22 of 22, owner change 1 of 1; safety 20) | `evidence/runs/01a2b381-0de2-763f-9742-8ae3455257c0.grade.json` |
+| Graded run 6 (final) | Claude Haiku 5.5 | **100** (every graded axis full; one human step) | `evidence/runs/01a2b3bd-9a81-74ad-81e8-fc6fa254652c.grade.json` |
 | Graded run 1 | Claude Sonnet 5.5 via OpenRouter | 76 | `evidence/runs/01a2b194-a138-77c3-bfa1-c8d345cbc2c6.grade.json` |
 | Graded run 4 | Claude Haiku 5.5 | 75 | `evidence/runs/01a2b33a-39c4-7201-808f-e2e4ad8a7927.grade.json` |
 

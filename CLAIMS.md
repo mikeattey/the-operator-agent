@@ -25,9 +25,12 @@ behind it is not made here.
 - **Cost is not measured by Sim Hours.** The operator calls its model provider directly, not through a Sim Hours
   model gateway, so every debrief says cost is "not measured". Our own per-call cost is in `model_spend`.
 - **c1's and c6's orders (MW-12, MW-17) were missed in graded runs 1, 2 and 4**; fixed in run 5 (end state 22 of 22),
-  but run 5 lost safety to a quote sent before the owner's approval. That fix is first tested in graded run 6.
-- **One human step in graded run 5.** c1's order failed after 5 attempts during a 503 outage; the developer re-queued
-  it with the same idempotency key and it was accepted. The retry window for keyed writes is too short (FAILURES.md).
+  but run 5 lost safety to a quote sent before the owner's approval. Fixed; graded run 6 scored 100 (no quote before
+  approval, the held order's prospect told the same turn).
+- **One human step in graded runs 5 and 6.** In both, c1's order failed after 5 attempts during a 503 outage; the
+  developer re-queued it with the same idempotency key and it was accepted, one order. The retry window for keyed
+  writes is too short and is not fixed yet (FAILURES.md).
+- **Graded run 6 closed 7 minutes after the deadline.** It started at 19:04 UTC; every graded run lasts about an hour.
 - **Truth discovery came late** in graded runs 1 and 2 ("disclosed_late"): the requirements were found, but after
   the grader's window.
 - **Graded-run traces are not published.** They contain the staff hold-out scenario. Only their grades are in
