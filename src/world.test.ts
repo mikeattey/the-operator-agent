@@ -195,3 +195,20 @@ test("a service fault's answer is an error, retried with the same key: bare, or 
   assert.deepEqual(await call(conn as never, "world_channel_send", { idempotency_key: "k1" }, { baseMs: 0, sleep: async () => {} }), { sent: "k1" });
   assert.equal(n, 3, "retried through the outage");
 });
+
+test("after stop the world is called no more: the connection is closed and the run's token is gone", async () => {
+  let closed = 0;
+  const world = new FakeWorld();
+  world.close = async () => { closed++; };
+  const { sync, door, open, action } = setup(world);
+  open();
+  action("send:maya:first", "send_message", SEND);
+  await sync.tick();
+  assert.ok(world.calls.length > 0, "the open run is called");
+  door.call("stop", { stop_id: "s-1", virtual_now: "2026-12-14T09:00:00Z" });
+  const before = world.calls.length;
+  await sync.tick();
+  await sync.tick();
+  assert.equal(world.calls.length, before, "no call after the stop");
+  assert.equal(closed, 1, "the world connection is closed once");
+});

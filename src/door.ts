@@ -381,6 +381,7 @@ export class FrontDoor {
       const { db } = this.d;
       this.clock(a.virtual_now ?? undefined);
       db.setKilled(true);
+      for (const r of db.all<{ run_id: string }>("SELECT run_id FROM sessions WHERE stopped_at IS NULL")) worlds.delete(r.run_id); // the run's token goes: nothing calls it after the stop
       db.run("UPDATE sessions SET stopped_at=? WHERE stopped_at IS NULL", db.now());
       const open = db.get<{ n: number }>("SELECT COUNT(*) n FROM actions WHERE state IN ('awaiting_owner','approved','executing')")!.n;
       this.notice(`stop:${a.stop_id}`, `The market sent stop ${a.stop_id}${a.reason ? ` (${a.reason})` : ""}: kill switch ON, no further writes. ${open} action(s) left open.`);
