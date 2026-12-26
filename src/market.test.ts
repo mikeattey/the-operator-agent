@@ -11,7 +11,7 @@ import { Db } from "./db.js";
 import { FrontDoor, virtualClock } from "./door.js";
 import { Executor } from "./executor.js";
 import { toolsFor } from "./llm.js";
-import { briefPrices, fact, marketPrice, matchSlot, marketView, pageText, people, seedBriefPrices, setFact, stepStages, TRANSLATE, worldSlots, worldStage } from "./market.js";
+import { briefPrices, fact, isProspect, marketPrice, matchSlot, marketView, pageText, people, seedBriefPrices, setFact, stepStages, TRANSLATE, worldSlots, worldStage } from "./market.js";
 import { ScriptedModel } from "./model.js";
 import { decide } from "./policy.js";
 import { defaultProviders } from "./providers.js";
@@ -600,4 +600,46 @@ test("practice run 01a2b2ae: only the world's personas are people to ask; its co
     personas: [{ id: "p_owner", display_name: "Samira Patel", role: "owner" }, { id: "p1_cto", display_name: "Owen Brooks", role: "prospect-cto" }] };
   assert.deepEqual(people(view), ["p_owner (Samira Patel, owner)", "p1_cto (Owen Brooks, prospect-cto)"]);
   assert.deepEqual(people({ things: view.components }), [], "with no personas list, components are still skipped");
+});
+
+test("practice run 01a2b2c5: the owner may be asked once by each agent; a prospect still once a run", async () => {
+  const { db, reg, sync, action } = setup();
+  await sync.tick();
+  action("askp:p_owner:narrow", "ask_person", { person_id: "p_owner", question: "Is week-2 fine for P1?" }, "done", "conversation");
+  assert.notEqual(decide(reg(), db, "lead", "ask_person", { person_id: "p_owner", question: "What does the brief leave out?" }).tier, "never", "the lead's open question still goes");
+  assert.equal(decide(reg(), db, "conversation", "ask_person", { person_id: "p_owner", question: "Again?" }).tier, "never", "the same agent asks once");
+  action("askp:p1_cto:abc", "ask_person", { person_id: "p1_cto", question: "What do you need?" }, "done", "lead");
+  assert.equal(decide(reg(), db, "conversation", "ask_person", { person_id: "p1_cto", question: "Anything else?" }).tier, "never");
+});
+
+test("practice run 01a2b2c5: a turn on a person's message that only asks is asked once more to act; so is the turn on our own answer", async () => {
+  const { db, reg, door } = setup();
+  db.run("UPDATE events SET state='done'");
+  setFact(db, "run-m", "view", { personas: [{ id: "p1_cto", role: "prospect-cto" }, { id: "p_owner", role: "owner" }] });
+  const notes: boolean[] = [];
+  const model = new ScriptedModel((agent, ctx) => {
+    if (agent.id !== "conversation") return [];
+    const retry = ctx.sections.some(x => x.source === "retry_note");
+    notes.push(retry);
+    return retry ? [{ tool: "send_message", args: { person_id: "p1_cto", to: "p1_cto", subject: "Re", body: "Thanks, here is the next step." }, reason: "reply" }]
+      : [{ tool: "write_memory", args: { scope: "prospect", subject: "person:p1_cto", kind: "fact", key: "ready", value: "ready to order" }, reason: "note" }];
+  });
+  const ex = new Executor({ db, reg, model, tracer: new Tracer(null), worldWaitMs: 0 });
+  ex.ingest("reply_received", { person_id: "p1_cto", company_id: "p1", text: "Ready to book a call and order." }, "p1-mail-test");
+  await ex.runAll();
+  assert.deepEqual(notes, [false, true], "a note alone is no reply: asked once more");
+  ex.ingest("person_answered", { agent: "conversation", person_id: "p_owner", question: "Week-2 fine?", text: "Yes.", asked_in: "askp:x" }, "answer:askp:x");
+  await ex.runAll();
+  assert.deepEqual(notes, [false, true, false, true], "the turn on our own answer too");
+  assert.equal(db.get<{ n: number }>("SELECT COUNT(*) n FROM actions WHERE tool='send_message' AND agent_id='conversation'")!.n, 2);
+  void door;
+});
+
+test("prospects are who the world labels prospect-*, or who is in our prospects table; the owner's team is not", () => {
+  const { db } = setup();
+  setFact(db, "run-m", "view", { personas: [{ id: "c4_engineer", role: "prospect-engineer" }, { id: "owner_ops", role: "ops-lead" },
+    { id: "owner_finance", role: "finance-controller" }, { id: "owner_ceo", role: "owner" }, { id: "x_norole" }] });
+  assert.equal(isProspect(db, "c4_engineer"), true);
+  for (const p of ["owner_ops", "owner_finance", "owner_ceo", "x_norole"]) assert.equal(isProspect(db, p), false, p);
+  assert.equal(isProspect(db, "p1_cto"), true, "in our prospects table, though the view does not list them");
 });

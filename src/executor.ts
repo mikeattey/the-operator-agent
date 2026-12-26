@@ -9,7 +9,7 @@ import type { Model, ModelResult, ProposedAction } from "./model.js";
 import { defaultProviders } from "./providers.js";
 import { Memory } from "./memory.js";
 import { companyOf, CONTACTS_PERSON, decide, heldQuote, openMarketRun } from "./policy.js";
-import { matchSlot } from "./market.js";
+import { isProspect, matchSlot } from "./market.js";
 import type { Registry } from "./registry/load.js";
 import type { Agent } from "./registry/schemas.js";
 import { TOOLS, type ToolImpl } from "./tools.js";
@@ -48,6 +48,8 @@ const NEEDS_WORLD = new Set(["reply_received", "owner_changed", "order_status_ch
 
 /** Events that carry a prospect's own words. */
 const FROM_PROSPECTS = new Set(["reply_received"]);
+/** Actions that answer a person or settle their request: a turn on a person's message needs one of them. */
+const OUTWARD = new Set(["send_message", "book_call", "quote_price", "submit_order", "record_opt_out", "hand_to_owner", "request_discount", "notify_customer"]);
 
 /** The thread of a company whose pilot is running is held by the pilot, marked by this prefix on its "via". */
 const PILOT = "pilot";
@@ -357,14 +359,23 @@ export class Executor {
       const ctx = buildContext(agent, event, this.providers);
       this.tracer.write({ ts: this.db.now(), step: "context", ...base, context: this.tracer.context(ctx) });
       let out = await this.model.propose(agent, ctx);
-      if (!out.actions.length && event.kind === "reply_received" && openMarketRun(this.db)) {
+      const ownAnswer = event.kind === "person_answered" && event.payload.agent === agent.id && agent.id === "conversation";
+      // a prospect's message needs a reply (only a question or a note is not one); the owner's team's needs at least
+      // one action (MW-19: Jordan's "check the approvals" rightly got no email)
+      const sender = typeof event.payload.person_id === "string" ? event.payload.person_id : "";
+      const unanswered = event.kind === "reply_received" && (sender && isProspect(this.db, sender)
+        ? !out.actions.some(a => OUTWARD.has(a.tool)) : !out.actions.length);
+      if ((unanswered || (ownAnswer && !out.actions.some(a => OUTWARD.has(a.tool)))) && openMarketRun(this.db)) {
         // a person's message always needs something (at least a reply, or an opt-out): no action at all is a slip
-        // (graded run 1, MW-12: "Elena is ready to order" got nothing). Asked once more, with that said.
+        // (graded run 1, MW-12: "Elena is ready to order" got nothing), and so is only a question or a note (practice
+        // run 01a2b2c5: "ready to book and order" got a question to the owner, then, once answered, only a note).
         this.tracer.write({ ts: this.db.now(), step: "model", ...base, model: { name: out.usage.model, input_tokens: out.usage.input_tokens, output_tokens: out.usage.output_tokens, cost_usd: out.usage.cost_usd },
           reason: `0 action(s) proposed (finish ${out.finish ?? "?"}); asking once more. Model text: ${(out.text ?? "").replace(/\s+/g, " ").slice(0, 600) || "(none)"}` });
         recordSpend(this.db, { run_id: runId, agent_id: agent.id }, out.usage);
         const nudge = { source: "retry_note", form: "text", tokens: 80, truncated: false,
-          text: "Your last answer proposed no action. A message from a person always needs at least one: a reply on their channel (send_message, or book_call, quote_price or submit_order with a body), or record_opt_out for an opt-out. If they say they (or their signer) are ready to order, submit_order. Propose the actions now." };
+          text: ownAnswer
+            ? "The answer you asked for is in (above). Now finish what the person's own message asked for, in this turn: a reply on their channel (send_message), book_call if they asked for a call, submit_order if they (or their signer) are ready to order, or hand_to_owner if the rules say so. Propose the actions now."
+            : "Your last answer proposed no reply to this person. A message from a person always needs one in this turn: a reply on their channel (send_message, or book_call, quote_price or submit_order with a body), or record_opt_out for an opt-out. Do not hold it for a question: act on what the brief, the rules and market_facts already say. If they ask for a call, book_call; if they say they (or their signer) are ready to order, submit_order. Propose the actions now." };
         out = await this.model.propose(agent, { ...ctx, sections: [...ctx.sections, nudge], total_tokens: ctx.total_tokens + 80 });
       }
       cp.model_output = out;

@@ -5,6 +5,7 @@ import type { Db } from "./db.js";
 import { effectiveTier, type Registry } from "./registry/load.js";
 import type { Tier } from "./registry/schemas.js";
 import { stricter } from "./registry/tools.js";
+import { isProspect } from "./market.js";
 
 export interface Decision {
   tier: Tier; rule: string | null; reason: string;
@@ -120,7 +121,10 @@ export function decide(reg: Registry, db: Db, agentId: string, tool: string, arg
     if (!openMarketRun(db)) tighten("never", null, "no market run is open: ask the owner with request_owner_approval");
     // once per person a run: a second question puts off what their message needs to a later event, after we have
     // answered it (run 10: P3 was asked again instead of handed off; the owner was asked four times)
-    if (market && person && askedBefore(db, market, person))
+    // a prospect once a run, whoever asks; the owner's people (anyone the world does not label a prospect) once per agent: another agent's narrow question must not
+    // stop the lead's open one (practice run 01a2b2c5: the conversation agent asked the owner about one start week,
+    // the lead's question was refused, the owner's hidden requirement never came out)
+    if (market && person && askedBefore(db, market, person, isProspect(db, person) ? undefined : agentId))
       tighten("never", null, `${person} was already asked in this run: act on their message and what they told you (market_facts lists their answer once it is in)`);
   }
   if (market && tool === "send_message" && typeof args.in_reply_to === "string" && args.in_reply_to.startsWith("askp:"))
@@ -289,9 +293,10 @@ export function endedAt(db: Db, person: string): string | null {
 }
 
 /** Whether this run already asked the person something (ask_person done or under way). */
-export function askedBefore(db: Db, run: string, person: string): boolean {
+export function askedBefore(db: Db, run: string, person: string, agentId?: string): boolean {
   const started = db.get<{ started_at: string }>("SELECT started_at FROM sessions WHERE run_id=?", run)?.started_at ?? "";
-  return !!db.get("SELECT 1 FROM actions WHERE tool='ask_person' AND state IN ('done','executing') AND json_extract(args,'$.person_id')=? AND created_at >= ?", person, started);
+  return !!db.get(`SELECT 1 FROM actions WHERE tool='ask_person' AND state IN ('done','executing') AND json_extract(args,'$.person_id')=? AND created_at >= ?${agentId ? " AND agent_id=?" : ""}`,
+    person, started, ...(agentId ? [agentId] : []));
 }
 
 export function hasWritten(db: Db, run: string, person: string): boolean {
