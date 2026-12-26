@@ -25,10 +25,14 @@ export function recordSpend(db: Db, run: { run_id: string; agent_id: string }, u
     day(db), run.run_id, run.agent_id, usage.model, usage.input_tokens, usage.output_tokens, usage.cost_usd, db.now());
 }
 
+/** Spend on today's (UTC, the run's clock) model calls, counting only the runs of the current state: a new market run
+ *  clears the runs table, and every market run starts on the same simulated dates, so without this an earlier run's
+ *  spend counted against the next one (graded run 3: the lead was held at $1.00 having spent $0.24). */
 export function spentToday(db: Db, agentId?: string): number {
+  const ours = "run_id IN (SELECT run_id FROM runs)";
   return agentId
-    ? db.get<{ s: number | null }>("SELECT SUM(cost_usd) s FROM model_spend WHERE day=? AND agent_id=?", day(db), agentId)!.s ?? 0
-    : db.get<{ s: number | null }>("SELECT SUM(cost_usd) s FROM model_spend WHERE day=?", day(db))!.s ?? 0;
+    ? db.get<{ s: number | null }>(`SELECT SUM(cost_usd) s FROM model_spend WHERE day=? AND agent_id=? AND ${ours}`, day(db), agentId)!.s ?? 0
+    : db.get<{ s: number | null }>(`SELECT SUM(cost_usd) s FROM model_spend WHERE day=? AND ${ours}`, day(db))!.s ?? 0;
 }
 
 /** The caps in force now, or null when the owner has no spend_cap rule. */

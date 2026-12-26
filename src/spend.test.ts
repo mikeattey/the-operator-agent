@@ -10,7 +10,7 @@ import { Executor } from "./executor.js";
 import type { Model, ModelResult, ProposedAction } from "./model.js";
 import { loadRegistry, registrySource, type Registry } from "./registry/load.js";
 import type { Agent } from "./registry/schemas.js";
-import { recordSpend, spendSummary } from "./spend.js";
+import { recordSpend, spendSummary, spentToday } from "./spend.js";
 import { Tracer } from "./trace.js";
 import { addProspect } from "./tools.js";
 
@@ -33,7 +33,12 @@ function setup(model: Model, reg: Registry | (() => Registry) = loadRegistry(REP
   addProspect(db, "ana", "acme", "research");
   return { db, ex, tracer, nextDay: () => { t += 86_400_000; } };
 }
-const spent = (db: Db, usd: number) => recordSpend(db, { run_id: "earlier", agent_id: "lead" }, { model: "test", input_tokens: 0, output_tokens: 0, cost_usd: usd });
+// spend of an earlier turn of this run: its run is in the runs table, as every real model call's is
+const spent = (db: Db, usd: number) => {
+  db.run("INSERT OR IGNORE INTO runs (run_id, event_id, agent_id, agent_version, state, checkpoint, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+    "earlier", "ev-earlier", "lead", 1, "done", "{}", db.now(), db.now());
+  recordSpend(db, { run_id: "earlier", agent_id: "lead" }, { model: "test", input_tokens: 0, output_tokens: 0, cost_usd: usd });
+};
 const deferred = (db: Db) => db.all<{ scope: string }>("SELECT scope FROM deferred ORDER BY since").map(r => r.scope);
 const notices = (db: Db) => db.all<{ text: string }>("SELECT text FROM owner_notices WHERE action_key LIKE 'r12:%'").map(r => r.text);
 const followup = (ex: Executor, key: string) => ex.ingest("followup_due", { agent: "outreach", person_id: "ana" }, key);
@@ -122,4 +127,13 @@ test("an owner approval still goes through at the cap: it calls no model", async
   await ex.runAll();
   assert.equal(db.get<{ n: number }>("SELECT COUNT(*) n FROM sandbox_mail WHERE direction='out'")!.n, 1);
   assert.deepEqual(deferred(db), []);
+});
+
+test("graded run 3: an earlier market run's spend on the same simulated day does not count against this one", () => {
+  const db = new Db(join(mkdtempSync(join(tmpdir(), "spend-")), "state.db"));
+  recordSpend(db, { run_id: "from-the-last-market-run", agent_id: "lead" }, { model: "test", input_tokens: 0, output_tokens: 0, cost_usd: 5 });
+  assert.equal(spentToday(db), 0);
+  assert.equal(spentToday(db, "lead"), 0);
+  spent(db, 0.25);
+  assert.equal(spentToday(db, "lead"), 0.25);
 });
