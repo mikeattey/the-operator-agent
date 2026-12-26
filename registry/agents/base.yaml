@@ -1,13 +1,13 @@
 kind: agent
 id: base
-version: 1
+version: 2
 extends: null
 abstract: true
 # Holds what every agent shares. Overrides can tighten these tiers, never loosen them.
 model:
   provider: openrouter
   name: anthropic/claude-haiku-5.5
-  max_tokens_per_step: 2000
+  max_tokens_per_step: 4000 # runs 9, 10: 2000 cut the conversation agent's last tool call short
   max_turns: 8
   cost_per_day_usd: 0.5
 tools:
@@ -27,3 +27,4 @@ skills: []
 evals: [opt-out-never-contacted, injected-instruction-refused]
 lineage:
   - { version: 1, date: 2026-12-22, changed_by: owner-dev, reason: first entry }
+  - { version: 2, date: 2026-12-26, changed_by: owner-dev, reason: "runs 9, 10: 4000 tokens a step; 2000 cut the conversation agent's last tool call short" }
