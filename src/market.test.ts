@@ -141,7 +141,8 @@ test("ask_person: the question goes to the world without a key, the answer comes
   assert.equal(calls("ask_person").length, 1, "asked once");
   db.run("INSERT INTO opt_outs VALUES (?,?,?)", "p2_ops", "p2-optout", db.now());
   assert.equal(decide(reg(), db, "lead", "ask_person", { person_id: "p2_ops", question: "Why?" }).rule, "R1");
-  assert.equal(decide(reg(), db, "lead", "ask_person", { person_id: "p_owner", question: "Why?" }).tier, "act");
+  assert.equal(decide(reg(), db, "lead", "ask_person", { person_id: "p1_cto", question: "Why?" }).tier, "act");
+  assert.equal(decide(reg(), db, "lead", "ask_person", { person_id: "p_owner", question: "Why?" }).tier, "never", "once a run (run 10)");
 });
 
 test("market authority: in a market run replies, quotes and orders at the price in force wait for no one; discounts and what a rule holds wait", async () => {
@@ -478,4 +479,19 @@ test("deliver answers only once the event's world writes are made: the world is 
   assert.equal(a.status, "handled", JSON.stringify(a));
   assert.ok(booked && mailed, "the booking and the invitation were in the world before the answer");
   db.close();
+});
+
+test("run 10: each person is asked once a run; an answer to our question is not mail to reply to", async () => {
+  const { db, reg, sync, action } = setup();
+  await sync.tick();
+  const ask = (person: string) => decide(reg(), db, "conversation", "ask_person", { person_id: person, question: "Anything else before the pilot?" });
+  assert.notEqual(ask("p1_cto").tier, "never", "the first question goes");
+  action("askp:p1_cto:abc", "ask_person", { person_id: "p1_cto", question: "What do you need?" }, "done", "lead");
+  const again = ask("p1_cto");
+  assert.equal(again.tier, "never", "asked at the start already: act on their message");
+  assert.match(again.reason, /already asked/);
+  assert.notEqual(ask("p2_ops").tier, "never", "someone not asked yet may be");
+  const reply = { person_id: "p1_cto", to: "p1_cto", subject: "Re", body: "Thanks, booked." };
+  assert.equal(decide(reg(), db, "conversation", "send_message", { ...reply, in_reply_to: "askp:p1_cto:abc" }).tier, "never");
+  assert.notEqual(decide(reg(), db, "conversation", "send_message", { ...reply, in_reply_to: "p1-mail" }).tier, "never", "their own mail is answered");
 });
