@@ -16,7 +16,7 @@ import type { Db } from "./db.js";
 import type { Registry } from "./registry/load.js";
 import { companyOf, openMarketRun } from "./policy.js";
 import { addProspect } from "./tools.js";
-import { approvalDecision, worlds } from "./world.js";
+import { approvalDecision, syncAlive, worlds, WORLD_TOOLS } from "./world.js";
 import { leadOf } from "./market.js";
 
 export const CONTRACT = { contract: "operator", contract_version: "1" } as const;
@@ -213,6 +213,12 @@ export class FrontDoor {
       const done = db.get<{ answer: string }>("SELECT answer FROM door_answers WHERE tool='deliver_final' AND key=?", key);
       if (done) return JSON.parse(done.answer);
       const state = db.get<{ state: string }>("SELECT state FROM events WHERE event_id=?", ack)?.state;
+      // the world is judged as it stands when we answer (runs 7-10: every case whose writes came after the answer was
+      // wrong; run 7's P3, written before its mail came, was right): wait for this event's world writes too
+      if (state && state !== "queued" && state !== "running" && Date.now() < until && this.worldPending(ack) > 0) {
+        await new Promise(r => setTimeout(r, 200));
+        continue;
+      }
       if (state && state !== "queued" && state !== "running") {
         const answer = this.outcome(eventId, ack, state);
         db.run("INSERT OR IGNORE INTO door_answers (tool, key, answer, at) VALUES ('deliver_final', ?, ?, ?)", key, JSON.stringify(answer), db.now());
@@ -221,6 +227,20 @@ export class FrontDoor {
       if (Date.now() >= until) return first;
       await new Promise(r => setTimeout(r, 200));
     }
+  }
+
+  /** How many of event `ack`'s done actions still wait to be written to the market world (none when no outbox loop
+   *  runs, no world is connected, or the kill switch is on). */
+  private worldPending(ack: string): number {
+    const { db } = this.d;
+    const run = openMarketRun(db);
+    if (!run || !worlds.has(run) || db.isKilled() || Date.now() - syncAlive.at > 5000) return 0;
+    const runs = db.all<{ run_id: string }>("SELECT run_id FROM runs WHERE event_id=?", ack).map(r => r.run_id);
+    if (!runs.length) return 0;
+    return db.get<{ n: number }>(
+      `SELECT COUNT(*) n FROM actions a LEFT JOIN world_sync s USING (action_key)
+       WHERE a.run_id IN (${runs.map(() => "?").join(",")}) AND a.state='done' AND a.tool IN (${WORLD_TOOLS.map(() => "?").join(",")})
+       AND (s.state IS NULL OR s.state='retry')`, ...runs, ...WORLD_TOOLS)!.n;
   }
 
   /** What the agents did with an event: each action and its state, and the model usage, for the deliver answer. */

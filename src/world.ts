@@ -65,6 +65,8 @@ export const BINDINGS: Record<string, RegExp[]> = {
   approval: [/^approvals?[_.-]?request/i, /request[_.-]?approval/i, /approval.*(create|ask)/i],
 };
 /** Our tools whose done actions are written to the world: those with a generic binding or a market translation. */
+/** When the outbox loop last ran: the door waits for an event's world writes only while the loop is alive. */
+export const syncAlive = { at: 0 };
 export const WORLD_TOOLS = [...new Set([...Object.keys(BINDINGS).filter(t => t !== "approval"), ...Object.keys(TRANSLATE)])];
 
 export function bind(ours: string, tools: WorldTool[]): WorldTool | undefined {
@@ -237,6 +239,7 @@ export class WorldSync {
 
   /** Push what is waiting, once. Returns how many items were written to the world. */
   async tick(): Promise<number> {
+    syncAlive.at = Date.now();
     const { db } = this.o;
     const runId = openMarketRun(db);
     if (!runId || db.isKilled()) return 0;

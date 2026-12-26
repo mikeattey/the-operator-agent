@@ -442,3 +442,40 @@ test("owner.changed: the policy pages are read again before the change is applie
   (sync as unknown as { factsAt: number }).factsAt = 0; await sync.tick();
   assert.equal(reads(), was + 1, "the changed page was read once more");
 });
+
+test("deliver answers only once the event's world writes are made: the world is judged as it stands at the answer (runs 7-10)", async () => {
+  const db = new Db(join(mkdtempSync(join(tmpdir(), "market-")), "state.db"));
+  db.clock = virtualClock(db);
+  const base = loadRegistry(REPO);
+  const reg = marketView(() => base, db);
+  const model = new ScriptedModel(agent => agent.id === "conversation"
+    ? [{ tool: "book_call", reason: "ready", args: { person_id: "p1_cto", to: "p1_cto", slot: "p-d1-1000", subject: "Call", body: "Booked for day 1, 10:00." } }] : []);
+  const ex = new Executor({ db, reg, model, tracer: new Tracer(null), worldWaitMs: 0 });
+  const door = new FrontDoor({ db, reg, ingest: (k, p, key) => ex.ingest(k, p, key), version: "0.1.0", eventLog: null, answerWithinMs: 8000 });
+  const world = new MarketWorld();
+  const call = world.callTool.bind(world);
+  // the real world takes its time: a write lands well after the agents are done
+  world.callTool = async (name: string, args: Record<string, unknown>) => {
+    if (name === "calendar_book_call" || name === "world_channel_send") await new Promise(r => setTimeout(r, 700));
+    return call(name, args);
+  };
+  const sync = new WorldSync({ db, connect: async () => world, toolsFile: null, log: () => {}, retryMs: 0, callOptions: { baseMs: 0, sleep: async () => {} },
+    ingest: (k, p, key) => ex.ingest(k, p, key) });
+  door.call("start_session", { run_id: "run-w", client_name: "Verified Delivery Sandbox", goal: { text: "Close P1" }, products: ["product-a"],
+    world: { mcp_url: "https://world.example/mcp", operator_token: "swanrun.v1.secret" }, virtual_now: "2026-12-22T09:00:00Z" });
+  addProspect(db, "p1_cto", "p1", "market");
+  db.run("UPDATE events SET state='done'");
+  const stop = new AbortController();
+  const loop = sync.run(stop.signal, 50);
+  await sync.tick(); // the world is read: slots and channels
+  const answer = door.callAsync("deliver", { event_id: "p1-mail", kind: "mail.received", virtual_now: "2026-12-23T09:00:00Z",
+    payload: { body: "Ready to book a call", lead_id: "p1", from_person: "p1_cto" } });
+  setTimeout(() => void ex.runAll(), 30);
+  const a = await answer as { status: string };
+  const booked = world.calls.some(c => c.name === "calendar_book_call");
+  const mailed = world.calls.some(c => c.name === "world_channel_send");
+  stop.abort(); await loop;
+  assert.equal(a.status, "handled", JSON.stringify(a));
+  assert.ok(booked && mailed, "the booking and the invitation were in the world before the answer");
+  db.close();
+});
