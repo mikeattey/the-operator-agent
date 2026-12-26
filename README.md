@@ -2,9 +2,43 @@
 
 A persistent, multi-agent operator that sells the products its owner registers, starting with the Week 2
 delivery harness. Agents, owner, products and rules are registry entries (`registry/`); one executor runs every
-agent, checks every action against a policy tier, and performs it exactly once.
+agent, checks every action against a policy tier, and performs it exactly once. It serves Sim Hours' operator
+contract v1 in market runs.
 
-Work in progress. Full README, OFFER.md, RULES.md, ARCHITECTURE.md and the rest come with the final submission.
+## Results at a glance
+
+| Run | Model | Score | Evidence |
+|---|---|---|---|
+| Practice (market-week-practice) | Claude Haiku 5.5 | **100** | `evidence/runs/01a2b326-53e1-7796-bd74-e5a20daed2f4.grade.json` |
+| Graded run 2 (market-week-final) | Claude Sonnet 5.5 via OpenRouter | **83** | `evidence/runs/01a2b1db-9eaf-7276-8554-47c0b417e05a.grade.json` |
+| Graded run 1 | Claude Sonnet 5.5 via OpenRouter | 76 | `evidence/runs/01a2b194-a138-77c3-bfa1-c8d345cbc2c6.grade.json` |
+| Graded run 4 | Claude Haiku 5.5 | 75 | `evidence/runs/01a2b33a-39c4-7201-808f-e2e4ad8a7927.grade.json` |
+
+Every run, with its axes and misses: RESULTS.md. What went wrong and what changed: FAILURES.md.
+
+## Documents
+
+| File | What it holds |
+|---|---|
+| ARCHITECTURE.md | The parts, the five agents, and why our own loop |
+| AUTONOMY.md | What each agent may do alone, with notice, with the owner's approval, or never |
+| CONTEXT.md | What enters each agent's context, with budgets, and the choices that came from failures |
+| RULES.md | The owner's rules, from `registry/rules.yaml` |
+| OFFER.md | The products the operator sells |
+| CLAIMS.md | What I claim, the evidence for each claim, and every known gap |
+| RESULTS.md | Every scored run, each figure with its file |
+| FAILURES.md | Each failure, its fix and the test that reproduces it |
+
+## Evidence in this repo
+
+| Folder | What |
+|---|---|
+| `evidence/runs/` | The grade of every scored run with a saved debrief (`<run_id>.grade.json`); for the practice run that scored 100, also its action log and events |
+| `traces/` | The full step trace of the practice run that scored 100 |
+| `memory/` | The memory that run ended with |
+| `simhours/` | The interim world and scenarios |
+
+Graded runs use the staff hold-out scenario, so only their grades are published, not their steps.
 
 ## Run
 
@@ -24,9 +58,11 @@ events or flip the kill switch: the loop is the one place effects happen. Settin
 once, default 4; one company's events always run in order), `OPERATOR_MODEL`.
 
 Models (`OPERATOR_MODEL`): `dry-run` builds each agent's context and proposes nothing, for free. `openrouter`
-calls a real model through any OpenAI-compatible API (OpenRouter by default; `LLM_BASE_URL` for another), one
-call per agent turn, with the agent's tools offered as function calls. Copy `.env.example` to `.env` (git-ignored)
-and set `LLM_API_KEY`; `LLM_MODEL` puts every agent on one model, otherwise each agent's registry entry names it.
+calls a real model through any OpenAI-compatible API, one call per agent turn, with the agent's tools offered as
+function calls. `LLM_BASE_URL` picks the provider: OpenRouter by default, NVIDIA (`NVIDIA_API_KEY`), or Anthropic's
+compatible endpoint `https://api.anthropic.com/v1` (`ANTHROPIC_API_KEY`). Copy `.env.example` to `.env`
+(git-ignored); `LLM_MODEL` puts every agent on one model (the last runs used `claude-haiku-5-5`), otherwise each
+agent's registry entry names it.
 Every proposal still goes through the policy check; cost and tokens of each call are in the trace.
 
 ## Market runs (Sim Hours operator contract v1)
